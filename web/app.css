@@ -337,3 +337,30 @@ dialog.sheet p { margin: 0; overflow-wrap: anywhere; }
 .notes ul { margin: 0; padding-left: 1.2rem; }
 .notes li + li { margin-top: 0.25rem; }
 #update-log { max-height: 16rem; }
+
+/* ---------- apps ---------- */
+.apps { display: grid; gap: 1rem; }
+.app-card { display: grid; gap: 0.6rem; padding: 1rem; background: var(--surface); border: 1px solid var(--line); border-radius: 12px; min-width: 0; }
+.app-card p { margin: 0; }
+.app-head { display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; }
+.app-head h2 { margin: 0; font-size: 1.15rem; overflow-wrap: anywhere; }
+.app-meta { font-size: 0.9rem; overflow-wrap: anywhere; }
+.app-address { font-weight: 600; color: var(--action); overflow-wrap: anywhere; }
+.app-out { max-height: 18rem; overflow: auto; margin: 0; }
+.app-settings summary, .add-app summary { cursor: pointer; color: var(--action); font-weight: 600; min-height: 40px; display: flex; align-items: center; }
+.app-settings > .stack, .app-settings > .row-buttons { margin-top: 0.6rem; }
+.add-app { margin-top: 1rem; padding: 0.25rem 1rem 1rem; background: var(--surface); border: 1px solid var(--line); border-radius: 12px; }
+.state { flex: none; padding: 0.15rem 0.6rem; border-radius: 999px; font-size: 0.85rem; font-weight: 600; background: var(--panel); color: var(--muted); }
+.state.ok { color: var(--ok); background: color-mix(in srgb, var(--ok) 14%, transparent); }
+.state.fail { color: var(--fail); background: color-mix(in srgb, var(--fail) 14%, transparent); }
+.state.warn { color: var(--warn); background: color-mix(in srgb, var(--warn) 16%, transparent); }
+.state.run { color: var(--action); background: color-mix(in srgb, var(--action) 14%, transparent); }
+.field { display: grid; gap: 0.35rem; }
+.field .fine { margin: 0; }
+.choice { align-items: flex-start; padding: 0.35rem 0; }
+.choice input { margin-top: 0.2rem; flex: none; }
+.key-box { display: grid; gap: 0.5rem; padding: 0.75rem; border: 1px dashed var(--line); border-radius: 10px; }
+.key-box pre { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 0.75rem; }
+.key-box button { justify-self: start; }
+button.rollback { display: block; text-align: left; min-height: 40px; padding: 0.45rem 0.8rem; overflow-wrap: anywhere; }
+.sub { font-size: 0.85rem; color: var(--muted); margin: 0.5rem 0 0; }

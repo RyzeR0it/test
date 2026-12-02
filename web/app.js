@@ -112,6 +112,7 @@ $("#logout").addEventListener("click", async () => {
 
 const loaders = {
   overview: loadOverview,
+  apps: loadApps,
   services: loadServices,
   files: loadFiles,
   logs: loadLogUnits,
@@ -955,6 +956,280 @@ $("#alerts-off").addEventListener("click", () => withButton($("#alerts-off"), as
   $("#alerts-setup").open = false;
   toast("Alerts turned off.");
 }));
+
+// ---------- apps ----------
+
+const APP_STATES = {
+  running: ["Running", "ok"],
+  starting: ["Starting", "run"],
+  stopped: ["Stopped", ""],
+  failed: ["Failed", "fail"],
+  "partly running": ["Partly running", "warn"],
+  "not deployed": ["Not deployed", ""],
+  unknown: ["Unknown", "warn"],
+};
+let appsData = { apps: [], domain: null, home: "" };
+const appOutput = new Map();   // app name -> text shown under its card (deploy output or logs)
+const appJobs = new Map();     // app name -> what's running for it ("Deploying", "Rolling back")
+let fieldCount = 0;
+
+function field(label, input, hint) {
+  input.id = `field-${++fieldCount}`;
+  return el("div", { class: "field" }, el("label", { for: input.id }, label), input,
+    hint ? el("p", { class: "muted fine" }, hint) : null);
+}
+
+function textInput(value, placeholder) {
+  const input = el("input", { type: "text", autocapitalize: "off", autocorrect: "off", spellcheck: "false" });
+  if (placeholder) input.placeholder = placeholder;
+  input.value = value || "";
+  return input;
+}
+
+function appForm(app, onSaved) {
+  const v = app || { name: "", dir: "", repo: "", branch: "main", private: false, kind: "compose", start: "", build: "", port: null };
+  const name = textInput(v.name, "mailvault");
+  const dir = textInput(v.dir, `${appsData.home}/apps/NAME`);
+  const repo = textInput(v.repo, "owner/name");
+  const branch = textInput(v.branch, "main");
+  const priv = el("input", { type: "checkbox" });
+  priv.checked = v.private;
+  const privRow = el("label", { class: "check" }, priv, "Private repo (MiniDeck makes a read-only key for it)");
+  const group = `kind-${++fieldCount}`;
+  const kinds = [
+    ["compose", "Docker Compose", "The repo has a compose file. MiniDeck builds and starts its containers."],
+    ["service", "Plain app", "A command that keeps running, like python3 app.py, run as a background service."],
+  ].map(([value, label, hint]) => {
+    const radio = el("input", { type: "radio", name: group, value });
+    radio.checked = v.kind === value;
+    return el("label", { class: "check choice" }, radio, el("span", {}, el("b", {}, label), el("br"), el("span", { class: "muted" }, hint)));
+  });
+  const kind = () => kinds.map((l) => l.querySelector("input")).find((r) => r.checked)?.value || "compose";
+  const start = textInput(v.start, "python3 app.py");
+  const build = textInput(v.build, "pip install -r requirements.txt");
+  const port = el("input", { type: "number", inputmode: "numeric", min: "1024", max: "65535" });
+  port.value = v.port || "";
+  const serviceFields = el("div", { class: "stack" },
+    field("Start command", start, "Runs in the app's folder and should keep running."),
+    field("Build command (optional)", build, "Runs before each start, like npm ci."));
+  const save = el("button", { type: "submit", class: "primary" }, app ? "Save changes" : "Add app");
+  const form = el("form", { class: "stack" },
+    app ? null : field("Name", name, "Lowercase letters, numbers and dashes. It becomes part of the app's address."),
+    field("Folder", dir, app ? null : "Where the code lives on the mini PC. Leave empty for apps/NAME in your home folder."),
+    field("GitHub repo (optional)", repo, "Leave empty for an app that's already in the folder: you still get start, stop and logs, just no Deploy."),
+    field("Branch", branch),
+    privRow,
+    el("fieldset", {}, el("legend", {}, "How it runs"), ...kinds),
+    serviceFields,
+    field("Port (optional)", port, "The port the app listens on at 127.0.0.1. With addresses turned on, this gives it an https address."),
+    el("div", { class: "row-buttons" }, save));
+  const sync = () => {
+    serviceFields.hidden = kind() !== "service";
+    privRow.hidden = !repo.value.trim();
+  };
+  form.addEventListener("change", sync);
+  repo.addEventListener("input", sync);
+  form.addEventListener("submit", (e) => {
+    e.preventDefault();
+    withButton(save, async () => {
+      const r = await api("/api/apps", { method: "POST", body: {
+        original: app ? app.name : undefined, name: name.value, dir: dir.value, repo: repo.value,
+        branch: branch.value, private: priv.checked, kind: kind(), start: start.value, build: build.value,
+        port: port.value ? Number(port.value) : null,
+      } });
+      toast(r.proxy_error ? `Saved, but ${r.proxy_error}.` : app ? "Saved." : `Added ${r.app.name}.`, Boolean(r.proxy_error));
+      onSaved(r.app);
+    });
+  });
+  sync();
+  return form;
+}
+
+function showAppOutput(name, text) {
+  appOutput.set(name, text);
+  const out = document.querySelector(`[data-app="${name}"] .app-out`);
+  if (!out) return;
+  out.hidden = false;
+  out.textContent = text;
+  out.scrollTop = out.scrollHeight;
+}
+
+async function followAppJob(name, id, doing) {
+  appJobs.set(name, doing);
+  renderApps();
+  let text = "";
+  showAppOutput(name, "");
+  const job = await streamJob(id, 0, (data) => {
+    text += data;
+    showAppOutput(name, text);
+  });
+  appJobs.delete(name);
+  const ok = job && job.code === 0;
+  toast(ok ? `${name}: ${doing.toLowerCase()} finished.` : `${name}: ${doing.toLowerCase()} failed. The output shows why.`, !ok);
+  await loadApps();
+}
+
+function appButton(label, cls, fn) {
+  const b = el("button", { type: "button", class: cls }, label);
+  b.addEventListener("click", () => withButton(b, fn));
+  return b;
+}
+
+function appCard(app) {
+  const doing = appJobs.get(app.name);
+  const [stateText, stateKind] = doing ? [doing, "run"] : APP_STATES[app.state] || [app.state, ""];
+  const last = app.history[0];
+  const codeLine = app.code ? `${app.code.commit.slice(0, 7)} ${app.code.subject}`
+    : app.repo ? "Not deployed yet." : "No GitHub repo; managed here only.";
+  const deployLine = last ? `Last deploy ${ago(last.time)}${last.ok ? "" : ", failed"}.` : null;
+
+  const buttons = [];
+  if (app.repo) {
+    const deploy = appButton(app.code ? "Deploy latest" : "Deploy", "primary", async () => {
+      const r = await api("/api/apps/deploy", { method: "POST", body: { name: app.name } });
+      followAppJob(app.name, r.id, "Deploying");
+    });
+    deploy.disabled = Boolean(doing);
+    buttons.push(deploy);
+  }
+  const act = (action) => async () => {
+    const r = await api("/api/apps/action", { method: "POST", body: { name: app.name, action } });
+    toast(`${app.name}: ${APP_STATES[r.state] ? APP_STATES[r.state][0].toLowerCase() : r.state}.`);
+    loadApps();
+  };
+  if (["running", "partly running", "starting", "failed"].includes(app.state)) {
+    buttons.push(appButton("Restart", "", act("restart")), appButton("Stop", "", act("stop")));
+  } else if (app.state !== "not deployed") {
+    buttons.push(appButton("Start", "", act("start")));
+  }
+  if (app.state !== "not deployed") {
+    buttons.push(appButton("Logs", "quiet", async () => {
+      const r = await api(`/api/apps/logs?name=${encodeURIComponent(app.name)}&lines=200`);
+      showAppOutput(app.name, r.text.trim() || "No log lines yet.");
+    }));
+  }
+
+  const keyBox = app.private && app.deploy_key ? el("div", { class: "key-box" },
+    el("p", {}, "So MiniDeck can read this private repo: on github.com open ", el("b", {}, app.repo),
+      ", go to Settings > Deploy keys > Add deploy key, paste this key, leave Allow write access off, and save."),
+    el("pre", { class: "terminal" }, app.deploy_key),
+    el("button", { type: "button", class: "quiet", onclick: () => navigator.clipboard.writeText(app.deploy_key)
+      .then(() => toast("Key copied."), () => toast("Copy failed", true)) }, "Copy key")) : null;
+
+  const earlier = [];
+  for (const h of app.history) {
+    if (!h.ok || !h.commit || (app.code && h.commit === app.code.commit) || earlier.some((e) => e.commit === h.commit)) continue;
+    earlier.push(h);
+  }
+  const rollbacks = earlier.length ? el("div", { class: "stack" },
+    el("p", { class: "sub" }, "Earlier versions that deployed fine"),
+    ...earlier.map((h) => appButton(`Roll back to ${h.commit.slice(0, 7)} ${h.subject} (${ago(h.time)})`, "rollback", async () => {
+      if (!confirm(`Roll ${app.name} back to ${h.commit.slice(0, 7)}? Deploy latest brings it forward again.`)) return;
+      const r = await api("/api/apps/deploy", { method: "POST", body: { name: app.name, commit: h.commit } });
+      followAppJob(app.name, r.id, "Rolling back");
+    }))) : null;
+
+  const removeNote = app.kind === "service"
+    ? "Its background service is stopped and removed. The folder is kept."
+    : "Its containers keep running and the folder is kept.";
+  const settings = el("details", { class: "app-settings" }, el("summary", {}, "Settings"),
+    appForm(app, () => loadApps()), rollbacks,
+    el("div", { class: "row-buttons" }, appButton("Remove from MiniDeck", "danger", async () => {
+      if (!confirm(`Remove ${app.name} from MiniDeck? ${removeNote}`)) return;
+      const r = await api("/api/apps/remove", { method: "POST", body: { name: app.name } });
+      toast(r.proxy_error ? `Removed, but ${r.proxy_error}.` : `Removed ${app.name}.`, Boolean(r.proxy_error));
+      appOutput.delete(app.name);
+      loadApps();
+    })));
+
+  const out = el("pre", { class: "terminal app-out" });
+  const saved = appOutput.get(app.name);
+  out.hidden = saved === undefined;
+  out.textContent = saved || "";
+
+  return el("article", { class: "app-card", "data-app": app.name },
+    el("div", { class: "app-head" }, el("h2", {}, app.name), el("span", { class: `state ${stateKind}` }, stateText)),
+    el("p", { class: "app-meta" }, codeLine),
+    deployLine ? el("p", { class: "muted app-meta" }, deployLine) : null,
+    app.address ? el("a", { class: "app-address", href: app.address, target: "_blank", rel: "noopener" }, app.address) : null,
+    app.code ? null : keyBox,
+    el("div", { class: "row-buttons" }, ...buttons),
+    out,
+    app.code && keyBox ? el("details", { class: "app-settings" }, el("summary", {}, "Deploy key"), keyBox) : null,
+    settings);
+}
+
+function renderApps() {
+  const { apps, domain } = appsData;
+  $("#apps-empty").hidden = apps.length > 0;
+  $("#apps-list").replaceChildren(...apps.map(appCard));
+  $("#apps-domain-line").textContent = domain
+    ? `Apps with a port are at https://NAME.${domain}:8444. Only your devices can open them.`
+    : "Off.";
+  $("#apps-domain-form").hidden = Boolean(domain) || !$("#apps-domain-progress").hidden;
+}
+
+async function loadApps() {
+  try { appsData = await api("/api/apps"); } catch (e) { if (e.status !== 401) toast(e.message, true); return; }
+  if (!$("#app-add-body").firstChild) resetAddForm();
+  renderApps();
+  const { jobs } = await api("/api/shell/jobs").catch(() => ({ jobs: [] }));
+  for (const job of jobs.filter((j) => j.status === "running")) {
+    const m = /^(Deploy|Roll back) (.+)$/.exec(job.label);
+    if (m && !appJobs.has(m[2])) followAppJob(m[2], job.id, m[1] === "Deploy" ? "Deploying" : "Rolling back");
+    if (job.label === "Set up app addresses") followDomainJob(job.id);
+  }
+}
+
+function resetAddForm() {
+  $("#app-add-body").replaceChildren(appForm(null, (app) => {
+    $("#app-add").open = false;
+    resetAddForm();
+    loadApps().then(() => document.querySelector(`[data-app="${app.name}"]`)?.scrollIntoView({ behavior: "smooth" }));
+  }));
+}
+
+let followingDomain = false;
+async function followDomainJob(id) {
+  if (followingDomain) return;
+  followingDomain = true;
+  $("#apps-domain-form").hidden = true;
+  $("#apps-domain-progress").hidden = false;
+  $("#apps-domain-state").textContent = "Setting up addresses…";
+  const log = $("#apps-domain-log");
+  log.textContent = "";
+  try {
+    const job = await streamJob(id, 0, (data) => {
+      log.append(data);
+      log.scrollTop = log.scrollHeight;
+    });
+    const ok = job && job.code === 0;
+    $("#apps-domain-state").textContent = ok ? "Addresses are on."
+      : job && job.sudo_wrong_password ? "That password wasn't accepted." : "Setting up addresses failed. The log shows why.";
+    if (ok) $("#apps-domain-progress").hidden = true;
+  } finally {
+    followingDomain = false;
+    await loadApps();
+  }
+}
+
+$("#apps-domain-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const domain = $("#apps-domain").value.trim();
+  if (!domain) return;
+  const password = await askPassword({
+    title: "Set up app addresses",
+    text: `Points ${domain.replace(/\.duckdns\.org$/, "")}.duckdns.org at your private network and gets its HTTPS certificate. Your Ubuntu password:`,
+    ok: "Set up",
+    allowSkip: false,
+  });
+  if (!password) return;
+  const button = $("#apps-domain-form button[type=submit]");
+  await withButton(button, async () => {
+    const r = await api("/api/apps/domain", { method: "POST", body: { domain, sudo_password: password } });
+    followDomainJob(r.id);
+  });
+});
 
 // ---------- network ----------
 

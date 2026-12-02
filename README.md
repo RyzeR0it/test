@@ -105,6 +105,35 @@ What it watches, once a minute:
 
 Each alert is sent once when something changes, not every minute while it stays that way. If an email can't be sent, the Alerts card says why.
 
+## Apps: deploy your projects from your phone
+
+The **Apps** page (Menu > Apps) runs your own projects from GitHub. Push to GitHub from wherever you work, then tap **Deploy** in MiniDeck and the new version is live.
+
+**Add an app:** Apps > **Add an app**.
+- **Name:** lowercase, like `mailvault`. It becomes part of the app's address.
+- **Folder:** where the code lives. Leave it empty for `~/apps/NAME`. For an app that's already on the mini PC, point at its folder.
+- **GitHub repo:** `owner/name`. Leave it empty for an app you only want to start, stop and read logs for (no Deploy).
+- **Private repo:** MiniDeck makes a read-only key just for that repo and shows it. On github.com, open the repo's **Settings > Deploy keys > Add deploy key**, paste it, leave **Allow write access** off, and save. The key can read that one repo and nothing else.
+- **How it runs:**
+  - **Docker Compose** if the repo has a compose file. Deploy runs `docker compose up -d --build`.
+  - **Plain app** for anything else. Give the command that starts it (like `python3 app.py`) and optionally a build command (like `npm ci`). It runs as a background service under your account, starts at boot, and restarts if it crashes.
+- **Port:** the port the app listens on at `127.0.0.1`, if it has a web page. That gives it an address (below).
+
+**Deploy** pulls the branch from GitHub, then builds and restarts the app, with the output shown live in the app's card. If the app stops right after starting, Deploy says so and shows its last log lines. Deploy refuses to overwrite files you edited on the mini PC itself (it lists them); files that aren't in the repo, like `.env`, are left alone.
+
+**Roll back:** each app's **Settings** lists earlier versions that deployed fine. Tap one to go back to it; **Deploy latest** brings it forward again.
+
+**Remove from MiniDeck** stops managing the app. Its folder is kept; a plain app's background service is stopped, while Docker containers keep running.
+
+### App addresses
+
+Apps with a port can get an address like `https://site.giet-apps.duckdns.org:8444` that only your own devices can open, with a real HTTPS certificate. One-time setup:
+
+1. Sign in at **duckdns.org** with the account you used for your home address, and add a second domain, like `giet-apps`. Its IP doesn't matter; MiniDeck sets it.
+2. In MiniDeck, Apps > **Addresses**, enter that name and your Ubuntu password.
+
+MiniDeck points the name at the mini PC's private network address and gets a wildcard certificate for it. The certificate renews itself. From then on, every app with a port gets its address as soon as you save it. MailVault's own setup is left as it is.
+
 ## Using it from your own projects
 
 Your devices run the real Tailscale client, so `tailscale ip`, `tailscale status`, `tailscale ping`, auth keys, tailnet IPs (`100.64.x.x`) and MagicDNS names (`device.home.arpa`) behave as they do on Tailscale's service. To join a server or script non-interactively, create a key in MiniDeck (**Network > Add a computer**) and run `tailscale up --reset --force-reauth --login-server=https://yourname.duckdns.org:8443 --authkey=KEY`.
@@ -142,8 +171,8 @@ sudo systemctl restart minideck
 
 **What can be reached, and from where**
 - **From the internet:** only Headscale (TCP 8443) and its relay helper (UDP 3478), the two ports you forwarded. Keep the Xfinity app's port-forward list to just those two.
-- **MiniDeck and RustDesk answer only over your private network.** A firewall rule on the mini PC (`/etc/minideck/firewall.nft`, applied at boot by `minideck-firewall`) blocks them from everywhere else, including your home Wi-Fi. MiniDeck also checks the address of every request.
-- **Access rules on your network** (`/etc/headscale/policy.hujson`): your devices can reach the mini PC only on SSH (22), MiniDeck, RustDesk (21118), Jellyfin (8096) if it's installed, and any port that one of your own apps listens on at the mini PC's private address (`100.64.x.x`) when the installer runs. For example, an app whose HTTPS proxy listens on `100.64.0.1:443` is allowed automatically. Binding to the private address like that is the way to make your own apps reachable from your devices and nowhere else. Devices can't reach each other, so a lost phone can't wander around. New devices you approve are covered automatically. To allow another port, add `"tcp:PORT"` to the `"ip"` list, delete the file's first line (so the installer keeps your version), and run `sudo systemctl reload headscale`.
+- **MiniDeck, RustDesk and app addresses answer only over your private network.** A firewall rule on the mini PC (`/etc/minideck/firewall.nft`, applied at boot by `minideck-firewall`) blocks them from everywhere else, including your home Wi-Fi. MiniDeck also checks the address of every request.
+- **Access rules on your network** (`/etc/headscale/policy.hujson`): your devices can reach the mini PC only on SSH (22), MiniDeck, RustDesk (21118), app addresses (8444), Jellyfin (8096) if it's installed, and any port that one of your own apps listens on at the mini PC's private address (`100.64.x.x`) when the installer runs. For example, an app whose HTTPS proxy listens on `100.64.0.1:443` is allowed automatically. Binding to the private address like that is the way to make your own apps reachable from your devices and nowhere else. Devices can't reach each other, so a lost phone can't wander around. New devices you approve are covered automatically. To allow another port, add `"tcp:PORT"` to the `"ip"` list, delete the file's first line (so the installer keeps your version), and run `sudo systemctl reload headscale`.
 
 **Signing in**
 - **2FA:** MiniDeck can require a 6-digit code from an authenticator app at sign-in. The installer offers to turn it on. Approving new devices happens inside MiniDeck, so this also protects joining your network. To turn it on later or move it to a new phone: `python3 /opt/minideck/minideck.py 2fa-setup --config /etc/minideck/config.json`, then `sudo systemctl restart minideck`. If you lose your authenticator, SSH in and run the same command with `2fa-off`.
@@ -164,6 +193,7 @@ sudo systemctl restart minideck
 - **DuckDNS controls your name.** If someone took over your DuckDNS account, they could point the name elsewhere and break your access (they still couldn't get into your network). Use two-factor login on the account you sign in with, and don't share the token.
 - **Sudo rule:** the installer lets your user run `systemctl`, `journalctl`, `apt-get` and `docker` as root without a password, so MiniDeck can restart services and install updates. That makes your account effectively root without a password. Delete `/etc/sudoers.d/minideck` if you don't want that. Service control, logs, the activity log's RustDesk entries, Docker, updates, and Restart/Shut down will stop working; status, files, the Command page and the Network page keep working.
 - **Alerts:** the Gmail app password is saved in `/etc/minideck/config.json`, which only your account can read, and it's in the nightly backups. An app password can do more than send mail, so if the mini PC or a backup is ever lost, delete it at myaccount.google.com/apppasswords.
+- **Apps** run as your user (plain apps) or through Docker (compose apps). Anyone who can push to an app's repo can change what runs on the mini PC the next time you tap Deploy, so keep push access to those repos to yourself. Deploy keys are read-only and work for one repo each; they're kept in `/var/lib/minideck/apps`.
 - The Command page runs anything you type, as your user. Set `"allow_shell": false` if you don't need it.
 - **sudo in the Command page:** your Ubuntu password is kept only in the open page, for 5 minutes. For each command it's handed to sudo through a temporary file only your account can read, deleted when the command ends. It's never written to the activity log, and the log notes which commands used it.
 
@@ -212,4 +242,4 @@ sudo bash uninstall.sh --everything   # also removes the network server; every d
 | `install.sh`, `uninstall.sh` | Setup and removal |
 | `VERSION`, `CHANGES.md` | The version number, and what changed in each version (shown before you update) |
 | `backup.py` | The daily backup (installed as `/usr/local/sbin/minideck-backup`) |
-| `test_minideck.py` | Tests: `python3 -m unittest test_minideck`. The Network tests also need a `headscale` binary and a folder with `tailscale` and `tailscaled`; set `MINIDECK_TEST_HEADSCALE` and `MINIDECK_TEST_TAILSCALE_DIR`. |
+| `test_minideck.py` | Tests: `python3 -m unittest test_minideck`. Some need real programs and run only when told where they are: `MINIDECK_TEST_HEADSCALE` and `MINIDECK_TEST_TAILSCALE_DIR` (network), `MINIDECK_TEST_SUDO_USER` and `MINIDECK_TEST_SUDO_PASSWORD` (sudo), `MINIDECK_TEST_DOCKER=1` (compose apps), `MINIDECK_TEST_CADDY` (a caddy binary, for app addresses) and `MINIDECK_TEST_SYSTEMD_USER=1` (plain apps, where `systemctl --user` works). |

@@ -33,6 +33,7 @@
 <div id="app" class="app" hidden>
   <nav id="nav-menu" class="nav" aria-label="Sections">
     <button data-view="overview" aria-current="page">Overview</button>
+    <button data-view="apps">Apps</button>
     <button data-view="services">Services</button>
     <button data-view="files">Files</button>
     <button data-view="logs">Logs</button>
@@ -132,6 +133,31 @@
         <button data-power="reboot">Restart</button>
         <button data-power="poweroff" class="danger">Shut down</button>
         <button id="logout" class="quiet">Sign out</button>
+      </div>
+    </section>
+
+    <section id="view-apps" class="view" hidden>
+      <p id="apps-empty" class="muted" hidden>Your own projects, deployed from GitHub. Add one below; after that, pushing to GitHub and tapping Deploy here puts the new version live.</p>
+      <div id="apps-list" class="apps"></div>
+
+      <details id="app-add" class="add-app">
+        <summary>Add an app</summary>
+        <div id="app-add-body"></div>
+      </details>
+
+      <h2>Addresses</h2>
+      <div class="update-card">
+        <p id="apps-domain-line" class="muted">&nbsp;</p>
+        <form id="apps-domain-form" class="stack" hidden>
+          <p class="muted fine">Apps with a port can get an https address that only your devices can open. To turn that on: sign in at <b>duckdns.org</b> with the account you used for your home address, add a second domain (like <b>giet-apps</b>), and enter it here. It takes a minute or two and asks for your Ubuntu password.</p>
+          <label for="apps-domain">DuckDNS name for apps</label>
+          <div class="inline-field"><input id="apps-domain" type="text" autocapitalize="off" spellcheck="false" placeholder="giet-apps"> .duckdns.org</div>
+          <div class="row-buttons"><button type="submit" class="primary">Set up addresses</button></div>
+        </form>
+        <div id="apps-domain-progress" class="update-block" hidden>
+          <p id="apps-domain-state"></p>
+          <pre id="apps-domain-log" class="terminal"></pre>
+        </div>
       </div>
     </section>
 

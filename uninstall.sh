@@ -14,6 +14,17 @@ rm -rf /opt/minideck
 rm -f /etc/minideck/config.json /etc/minideck/.rdp-password-set /etc/minideck/.rustdesk-password-set
 rm -rf /var/lib/minideck
 
+# App addresses: MiniDeck's Caddy setup. Your apps themselves, their folders and services are left running.
+systemctl disable --now minideck-apps-cert-renew.timer 2>/dev/null || true
+rm -f /etc/systemd/system/minideck-apps-cert-renew.{service,timer} /usr/local/sbin/minideck-apps-domain \
+      /usr/local/sbin/minideck-apps-cert-installed /usr/local/sbin/minideck-apps-cert-renew
+rm -rf /etc/minideck/lego-apps
+if grep -qs '^# Written by MiniDeck' /etc/caddy/Caddyfile; then
+    systemctl disable --now caddy 2>/dev/null || true
+    apt-get purge -y -qq caddy >/dev/null 2>&1 || true
+    rm -rf /etc/caddy
+fi
+
 if [[ -f /etc/gdm3/custom.conf.minideck-backup ]]; then
     mv /etc/gdm3/custom.conf.minideck-backup /etc/gdm3/custom.conf
     echo "Restored the original login screen settings (takes effect after a reboot)."
@@ -50,7 +61,8 @@ To remove the rest:
 EOF
 else
     cat <<'EOF'
-MiniDeck app removed. Your network, its certificate renewal, the DuckDNS updater, daily backups
+MiniDeck app removed. Apps you deployed keep running, but no longer have their https addresses.
+Your network, its certificate renewal, the DuckDNS updater, daily backups
 and the firewall rule protecting RustDesk are still running, so your devices stay connected. To remove those too: sudo bash uninstall.sh --everything
 EOF
 fi

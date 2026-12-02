@@ -1,12 +1,14 @@
 import base64
 import email
 import http.client
+import http.server
 import json
 import os
 import queue
 import re
 import shutil
 import signal
+import socket
 import socketserver
 import ssl
 import subprocess
@@ -15,6 +17,7 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.request
 from unittest import mock
 
 import minideck
@@ -629,10 +632,9 @@ TS_DIR = os.environ.get("MINIDECK_TEST_TAILSCALE_DIR", "")
 
 
 def free_port():
-    import socket
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
 
 
 @unittest.skipUnless(HS_BIN and TS_DIR,
@@ -1153,6 +1155,386 @@ class AlertTest(ServerTest.__base__):
         for _ in range(7):
             self.request("POST", "/api/login", {"password": "wrong"})
         self.assertEqual(self.subjects(gmail, 1), ["MiniDeck: 5 wrong sign-ins"])
+
+
+
+def git(*args, cwd=None):
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "init.defaultBranch=main", *args],
+                   cwd=cwd, check=True, capture_output=True)
+
+
+class SourceRepo:
+    """A local stand-in for a GitHub repo: a bare repo plus a working copy to push commits from."""
+
+    def __init__(self, root):
+        self.bare = os.path.join(root, "origin.git")
+        self.work = os.path.join(root, "work")
+        git("init", "--bare", self.bare)
+        git("clone", self.bare, self.work)
+
+    def commit(self, files, message):
+        for name, text in files.items():
+            with open(os.path.join(self.work, name), "w") as f:
+                f.write(text)
+        git("add", "-A", cwd=self.work)
+        git("commit", "-m", message, cwd=self.work)
+        git("push", "origin", "HEAD:main", cwd=self.work)
+        return subprocess.run(["git", "rev-parse", "HEAD"], cwd=self.work, capture_output=True,
+                              text=True, check=True).stdout.strip()
+
+
+class AppsBase(ServerTest.__base__):
+    """A signed-in MiniDeck with a local git repo standing in for GitHub."""
+
+    real_systemd = False
+
+    setUp_server = ServerTest.setUp
+    tearDown = ServerTest.tearDown
+    request = ServerTest.request
+    login = ServerTest.login
+    stream = ServerTest.stream
+
+    def setUp(self):
+        self.setUp_server()
+        self.home = tempfile.mkdtemp(dir=os.path.expanduser("~"), prefix="minideck-apps-test-")
+        self.addCleanup(shutil.rmtree, self.home, True)
+        self.repo = SourceRepo(self.tmp.name)
+        self.reload_log = os.path.join(self.tmp.name, "reloads")
+        self.cfg["apps_dir"] = os.path.join(self.tmp.name, "apps-state")
+        self.cfg["apps_proxy"] = {**minideck.DEFAULT_CONFIG["apps_proxy"],
+                                  "domain_file": os.path.join(self.tmp.name, "domain"),
+                                  "caddy_file": os.path.join(self.tmp.name, "apps.caddy"),
+                                  "bind": "127.0.0.1",
+                                  "reload": ["sh", "-c", f"echo reload >> {self.reload_log}"]}
+        patches = [mock.patch.object(minideck, "repo_url", lambda app: self.repo.bare)]
+        if not self.real_systemd:
+            # Plain apps run under systemd --user on the mini PC; `true` stands in for it here.
+            patches.append(mock.patch.object(minideck, "user_systemctl", lambda *args: ["true", *args]))
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.login()
+
+    def save(self, **fields):
+        return self.request("POST", "/api/apps", {"kind": "service", "start": "python3 -m http.server",
+                                                  "repo": "owner/site", **fields})
+
+    def deploy(self, name, commit=None):
+        code, r = self.request("POST", "/api/apps/deploy", {"name": name, "commit": commit})
+        self.assertEqual(code, 200, r)
+        events, text = self.stream(r["id"])
+        return events[-1], text
+
+    def read(self, *parts):
+        with open(os.path.join(*parts)) as f:
+            return f.read()
+
+
+class AppsTest(AppsBase):
+    """Deploying from a git repo, rolling back, deploy keys and proxy addresses, with the app runtimes
+    stubbed. DockerAppTest and CaddyTest use the real ones."""
+
+    def test_app_settings_are_checked(self):
+        folder = os.path.join(self.home, "site")
+        bad = [dict(name="Bad Name", dir=folder), dict(name="site", dir="/etc/site"),
+               dict(name="site", dir=folder, repo="not a repo"), dict(name="site", dir=folder, branch="a..b"),
+               dict(name="site", dir=folder, start=""), dict(name="site", dir=folder, start="a\nb"),
+               dict(name="site", dir=folder, port=80), dict(name="site", dir=folder, port=self.cfg["port"]),
+               dict(name="site", dir=folder, kind="vm")]
+        for fields in bad:
+            self.assertEqual(self.save(**fields)[0], 400, fields)
+        code, r = self.save(name="site", dir=folder, port=9001, repo="https://github.com/owner/site.git",
+                            private=False)
+        self.assertEqual(code, 200, r)
+        self.assertEqual((r["app"]["repo"], r["app"]["branch"], r["app"]["state"]), ("owner/site", "main", "not deployed"))
+        self.assertEqual(self.save(name="site", dir=folder)[0], 409)
+        self.assertEqual(self.save(name="other", dir=os.path.join(self.home, "o"), port=9001)[0], 409)
+        with open(self.config_path) as f:
+            self.assertEqual([a["name"] for a in json.load(f)["apps"]], ["site"])
+
+    def test_deploy_update_roll_back_and_refuse_to_overwrite_local_edits(self):
+        first = self.repo.commit({"index.html": "one"}, "First page")
+        folder = os.path.join(self.home, "site")
+        self.save(name="site", dir=folder)
+
+        end, text = self.deploy("site")
+        self.assertEqual(end["code"], 0, text)
+        self.assertIn("Downloading owner/site for the first time", text)
+        self.assertEqual(self.read(folder, "index.html"), "one")
+
+        second = self.repo.commit({"index.html": "two"}, "Second page")
+        end, text = self.deploy("site")
+        self.assertEqual((end["code"], end["label"]), (0, "Deploy site"), text)
+        self.assertEqual(self.read(folder, "index.html"), "two")
+        app = self.request("GET", "/api/apps")[1]["apps"][0]
+        self.assertEqual((app["code"]["commit"], app["code"]["subject"]), (second, "Second page"))
+        self.assertEqual([(h["commit"], h["ok"]) for h in app["history"]], [(second, True), (first, True)])
+
+        end, text = self.deploy("site", commit=first)
+        self.assertEqual((end["code"], end["label"]), (0, "Roll back site"), text)
+        self.assertEqual(self.read(folder, "index.html"), "one")
+
+        with open(os.path.join(folder, "index.html"), "w") as f:
+            f.write("edited on the mini PC")
+        with open(os.path.join(folder, "notes.txt"), "w") as f:
+            f.write("untracked files are fine")
+        end, text = self.deploy("site")
+        self.assertNotEqual(end["code"], 0)
+        self.assertIn("Commit and push the changes from the mini PC", text)
+        self.assertIn("index.html", text)
+        self.assertEqual(self.read(folder, "index.html"), "edited on the mini PC")
+        self.assertFalse(self.request("GET", "/api/apps")[1]["apps"][0]["history"][0]["ok"])
+
+        self.assertEqual(self.request("POST", "/api/apps/deploy", {"name": "site", "commit": "abc"})[0], 400)
+        self.assertEqual(self.request("POST", "/api/apps/deploy", {"name": "nope"})[0], 404)
+
+    def test_deploy_refuses_a_folder_that_isnt_a_copy_of_the_repo(self):
+        self.repo.commit({"index.html": "one"}, "First page")
+        folder = os.path.join(self.home, "existing")
+        os.makedirs(folder)
+        with open(os.path.join(folder, "keep.txt"), "w") as f:
+            f.write("mine")
+        self.save(name="existing", dir=folder)
+        end, text = self.deploy("existing")
+        self.assertNotEqual(end["code"], 0)
+        self.assertIn("already has files", text)
+        self.assertEqual(os.listdir(folder), ["keep.txt"])
+
+    def test_private_repos_get_a_deploy_key_and_only_trust_githubs_published_host_key(self):
+        code, r = self.save(name="secret", dir=os.path.join(self.home, "secret"), private=True)
+        self.assertEqual(code, 200, r)
+        key = r["app"]["deploy_key"]
+        self.assertTrue(key.startswith("ssh-ed25519 ") and key.endswith(" minideck-secret"), key)
+        key_file = minideck.app_key_path(self.cfg, "secret")
+        self.assertEqual(os.stat(key_file).st_mode & 0o777, 0o600)
+        app = self.cfg["apps"][0]
+        script = minideck.deploy_script(self.cfg, app)
+        self.assertIn("StrictHostKeyChecking=yes", script)
+        self.assertIn(key_file, script)
+        known_hosts = os.path.join(self.cfg["apps_dir"], "known_hosts")
+        fingerprint = subprocess.run(["ssh-keygen", "-lf", known_hosts], capture_output=True, text=True, check=True).stdout
+        self.assertIn("SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU github.com (ED25519)", fingerprint)
+
+        self.assertEqual(self.request("POST", "/api/apps/remove", {"name": "secret"})[0], 200)
+        self.assertFalse(os.path.exists(key_file))
+        self.assertEqual(self.cfg["apps"], [])
+
+    def test_addresses_are_written_for_apps_with_a_port_and_the_proxy_reloaded(self):
+        self.save(name="site", dir=os.path.join(self.home, "site"), port=9001)
+        self.assertFalse(os.path.exists(self.cfg["apps_proxy"]["caddy_file"]))   # no domain yet: nothing to do
+        with open(self.cfg["apps_proxy"]["domain_file"], "w") as f:
+            f.write("my-apps.duckdns.org\n")
+        code, r = self.save(name="blog", dir=os.path.join(self.home, "blog"), port=9002)
+        self.assertEqual((code, r["proxy_error"], r["app"]["address"]), (200, "", "https://blog.my-apps.duckdns.org:8444"))
+        self.save(name="worker", dir=os.path.join(self.home, "worker"))      # no port: no address
+        caddy = self.read(self.cfg["apps_proxy"]["caddy_file"])
+        self.assertIn("https://site.my-apps.duckdns.org:8444 {\n\tbind 127.0.0.1\n", caddy)
+        self.assertIn("reverse_proxy 127.0.0.1:9002", caddy)
+        self.assertNotIn("worker", caddy)
+        reloads = self.read(self.reload_log).count("reload")
+        self.assertEqual(reloads, 1)                       # the worker changed nothing, so no reload
+
+        self.cfg["apps_proxy"]["reload"] = ["sh", "-c", "echo 'Error: bad config' >&2; exit 1"]
+        code, r = self.request("POST", "/api/apps/remove", {"name": "blog"})
+        self.assertEqual(code, 200)
+        self.assertIn("Error: bad config", r["proxy_error"])
+
+    def test_address_setup_needs_a_password_and_runs_the_helper(self):
+        self.assertEqual(self.request("POST", "/api/apps/domain", {"domain": "bad name", "sudo_password": "pw"})[0], 400)
+        self.assertEqual(self.request("POST", "/api/apps/domain", {"domain": "my-apps"})[0], 400)
+        with mock.patch.object(minideck, "apps_domain_command", lambda name: f"echo would-set-up {name}"):
+            code, r = self.request("POST", "/api/apps/domain", {"domain": "My-Apps.duckdns.org", "sudo_password": "pw"})
+            self.assertEqual(code, 200, r)
+            events, text = self.stream(r["id"])
+        self.assertEqual((text.strip(), events[-1]["with_password"]), ("would-set-up my-apps", True))
+
+
+
+def http_get(url, timeout=5):
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as resp:
+            return resp.read().decode()
+    except OSError as e:
+        return f"unreachable: {e}"
+
+
+@unittest.skipUnless(os.environ.get("MINIDECK_TEST_DOCKER"), "set MINIDECK_TEST_DOCKER=1 to run against Docker")
+class DockerAppTest(AppsBase):
+    """Real Docker Compose: build, start, update, stop, logs, and a container that won't stay up."""
+
+    def setUp(self):
+        super().setUp()
+        self.web_port = free_port()
+        self.folder = os.path.join(self.home, "web")
+        self.addCleanup(subprocess.run, [*minideck.DOCKER, "compose", "--project-directory", self.folder,
+                                         "down", "--rmi", "local"], capture_output=True)
+
+    def project(self, page, command='["sh", "-c", "echo serving pages; exec httpd -f -p 8080 -h /www"]'):
+        return {
+            "compose.yaml": f"services:\n  web:\n    build: .\n    command: {command}\n"
+                            f"    ports: [\"127.0.0.1:{self.web_port}:8080\"]\n",
+            "Dockerfile": "FROM busybox\nCOPY index.html /www/index.html\n",
+            "index.html": page,
+        }
+
+    def test_compose_app_deploys_updates_and_stops(self):
+        self.repo.commit(self.project("version one"), "One")
+        self.save(name="web", dir=self.folder, kind="compose", port=self.web_port)
+        end, text = self.deploy("web")
+        self.assertEqual(end["code"], 0, text)
+        self.assertEqual(http_get(f"http://127.0.0.1:{self.web_port}/"), "version one")
+        self.assertEqual(self.request("GET", "/api/apps")[1]["apps"][0]["state"], "running")
+
+        self.repo.commit({"index.html": "version two"}, "Two")
+        end, text = self.deploy("web")
+        self.assertEqual(end["code"], 0, text)
+        self.assertEqual(http_get(f"http://127.0.0.1:{self.web_port}/"), "version two")
+
+        self.assertEqual(self.request("POST", "/api/apps/action", {"name": "web", "action": "stop"})[1]["state"], "stopped")
+        self.assertTrue(http_get(f"http://127.0.0.1:{self.web_port}/").startswith("unreachable"))
+        self.assertEqual(self.request("POST", "/api/apps/action", {"name": "web", "action": "start"})[1]["state"], "running")
+        code, r = self.request("GET", "/api/apps/logs?name=web&lines=50")
+        self.assertEqual(code, 200)
+        self.assertIn("serving pages", r["text"])
+
+    def test_a_container_that_exits_fails_the_deploy_with_its_logs(self):
+        self.repo.commit(self.project("x", command='["sh", "-c", "echo database missing; exit 3"]'), "Broken")
+        self.save(name="web", dir=self.folder, kind="compose")
+        end, text = self.deploy("web")
+        self.assertNotEqual(end["code"], 0)
+        self.assertIn("aren't staying up", text)
+        self.assertIn("database missing", text)
+
+
+@unittest.skipUnless(os.environ.get("MINIDECK_TEST_CADDY"), "set MINIDECK_TEST_CADDY to a caddy binary to run")
+class CaddyTest(AppsBase):
+    """The real Caddy, with the site list MiniDeck writes and a wildcard certificate."""
+
+    def setUp(self):
+        super().setUp()
+        d = self.tmp.name
+        self.cert, self.key = os.path.join(d, "apps.crt"), os.path.join(d, "apps.key")
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2",
+                        "-subj", "/CN=apps.test", "-addext", "subjectAltName=DNS:*.apps.test",
+                        "-keyout", self.key, "-out", self.cert], check=True, capture_output=True)
+        admin, self.proxy_port = free_port(), free_port()
+        apps_file = os.path.join(d, "apps.caddy")
+        with open(apps_file, "w") as f:          # as the installer leaves it; Caddy 2.6 rejects an empty file
+            f.write("# Written by MiniDeck from its Apps page. Changes here are overwritten.\n")
+        main = os.path.join(d, "Caddyfile")
+        with open(main, "w") as f:
+            f.write(f"{{\n\tadmin localhost:{admin}\n\tauto_https off\n\tstorage file_system {d}/caddy-data\n}}\n"
+                    f"import {apps_file}\n")
+        caddy = os.environ["MINIDECK_TEST_CADDY"]
+        env = {**os.environ, "XDG_CONFIG_HOME": d, "XDG_DATA_HOME": d}
+        proc = subprocess.Popen([caddy, "run", "--config", main, "--adapter", "caddyfile"], env=env,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(proc.wait)
+        self.addCleanup(proc.terminate)
+        deadline = time.time() + 15
+        while http_get(f"http://localhost:{admin}/config/").startswith("unreachable"):
+            self.assertLess(time.time(), deadline, "caddy didn't start")
+            time.sleep(0.2)
+        with open(os.path.join(d, "domain"), "w") as f:
+            f.write("apps.test")
+        self.cfg["apps_proxy"].update(cert=self.cert, key=self.key, port=self.proxy_port, reload=[
+            caddy, "reload", "--config", main, "--adapter", "caddyfile", "--address", f"localhost:{admin}"])
+
+    def backend(self, text):
+        port = free_port()
+        handler = type("H", (http.server.BaseHTTPRequestHandler,), {
+            "do_GET": lambda h: (h.send_response(200), h.end_headers(), h.wfile.write(text.encode())),
+            "log_message": lambda *a: None})
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", port), handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return port
+
+    def fetch(self, name):
+        ctx = ssl.create_default_context(cafile=self.cert)
+        conn = http.client.HTTPSConnection("127.0.0.1", self.proxy_port, context=ctx, timeout=5)
+        conn.sock = ctx.wrap_socket(socket.create_connection(("127.0.0.1", self.proxy_port)),
+                                    server_hostname=f"{name}.apps.test")
+        conn.request("GET", "/", headers={"Host": f"{name}.apps.test:{self.proxy_port}"})
+        try:
+            resp = conn.getresponse()
+            return resp.status, resp.read().decode()
+        finally:
+            conn.close()
+
+    def test_each_app_with_a_port_gets_an_https_address(self):
+        code, r = self.save(name="site", dir=os.path.join(self.home, "site"), port=self.backend("hello from site"))
+        self.assertEqual((code, r["proxy_error"]), (200, ""))
+        self.assertEqual(self.fetch("site"), (200, "hello from site"))
+        # Bound to the one address it's given (the private network's on the mini PC), not to all of them.
+        others = subprocess.run(["hostname", "-I"], capture_output=True, text=True).stdout.split()
+        for ip in [a for a in others if ":" not in a and not a.startswith("127.")][:1]:
+            with self.assertRaises(ConnectionRefusedError):
+                socket.create_connection((ip, self.proxy_port), timeout=3).close()
+        self.save(name="blog", dir=os.path.join(self.home, "blog"), port=self.backend("hello from blog"))
+        self.assertEqual(self.fetch("blog"), (200, "hello from blog"))
+        self.assertEqual(self.fetch("site"), (200, "hello from site"))
+
+        self.assertEqual(self.request("POST", "/api/apps/remove", {"name": "site"})[1]["proxy_error"], "")
+        self.assertNotIn("hello from site", self.fetch("site")[1])
+        self.assertEqual(self.fetch("blog"), (200, "hello from blog"))
+        # With no addresses left, the file still has to be one Caddy accepts.
+        self.assertEqual(self.request("POST", "/api/apps/remove", {"name": "blog"})[1]["proxy_error"], "")
+
+
+
+@unittest.skipUnless(os.environ.get("MINIDECK_TEST_SYSTEMD_USER"),
+                     "set MINIDECK_TEST_SYSTEMD_USER=1 where systemctl --user works (a lingering user)")
+class SystemdAppTest(AppsBase):
+    """Plain apps under the real systemd user manager, as on the mini PC."""
+
+    real_systemd = True
+
+    def app_source(self, text, crash=False):
+        return {"app.py": (
+            "import http.server, sys\n"
+            + ("sys.exit('config file missing')\n" if crash else "")
+            + "class H(http.server.BaseHTTPRequestHandler):\n"
+            "    def do_GET(self):\n"
+            "        self.send_response(200); self.end_headers(); self.wfile.write(open('page.txt', 'rb').read())\n"
+            "print('listening', flush=True)\n"
+            "http.server.HTTPServer(('127.0.0.1', int(sys.argv[1])), H).serve_forever()\n"),
+            "page.txt": text}
+
+    def test_plain_app_runs_as_a_user_service(self):
+        port = free_port()
+        self.repo.commit(self.app_source("version one"), "One")
+        self.save(name="plain", dir=os.path.join(self.home, "plain"), start=f"python3 app.py {port}",
+                  build="echo building now", port=port)
+        self.addCleanup(minideck.remove_service_unit, {"name": "plain"})
+        end, text = self.deploy("plain")
+        self.assertEqual(end["code"], 0, text)
+        self.assertIn("building now", text)
+        self.assertEqual(http_get(f"http://127.0.0.1:{port}/"), "version one")
+        self.assertEqual(self.request("GET", "/api/apps")[1]["apps"][0]["state"], "running")
+        self.assertIn("listening", self.request("GET", "/api/apps/logs?name=plain")[1]["text"])
+
+        self.repo.commit({"page.txt": "version two"}, "Two")
+        end, text = self.deploy("plain")
+        self.assertEqual(end["code"], 0, text)
+        self.assertEqual(http_get(f"http://127.0.0.1:{port}/"), "version two")
+
+        self.assertEqual(self.request("POST", "/api/apps/action", {"name": "plain", "action": "stop"})[1]["state"], "stopped")
+        self.assertEqual(self.request("POST", "/api/apps/action", {"name": "plain", "action": "start"})[1]["state"], "running")
+
+        self.repo.commit(self.app_source("x", crash=True), "Crash")
+        end, text = self.deploy("plain")
+        self.assertNotEqual(end["code"], 0)
+        self.assertIn("stopped right after starting", text)
+        self.assertIn("config file missing", text)
+
+        unit = os.path.expanduser("~/.config/systemd/user/minideck-app-plain.service")
+        self.assertTrue(os.path.exists(unit))
+        self.assertEqual(self.request("POST", "/api/apps/remove", {"name": "plain"})[0], 200)
+        self.assertFalse(os.path.exists(unit))
+        code, _ = minideck.run(["systemctl", "--user", "is-active", "minideck-app-plain"], env=minideck.USER_ENV)
+        self.assertNotEqual(code, 0)
 
 
 if __name__ == "__main__":

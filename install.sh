@@ -9,6 +9,7 @@ set -euo pipefail
 HEADSCALE_VERSION="${HEADSCALE_VERSION:-0.29.7}"   # versions this installer was tested against
 LEGO_VERSION="${LEGO_VERSION:-4.35.2}"
 NET_PORT=8443        # Xfinity users report inbound 80 and 443 being filtered, so avoid them
+APPS_PORT=8444       # app addresses, private network only
 STUN_PORT=3478
 SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 APP_DIR=/opt/minideck
@@ -59,7 +60,7 @@ ask_password() {
 
 step "Installing base packages"
 apt-get update -qq
-apt-get install -y -qq curl python3 openssl iproute2 >/dev/null
+apt-get install -y -qq curl python3 openssl iproute2 git openssh-client >/dev/null
 install -d -m 700 -o "$TARGET_USER" -g "$TARGET_USER" "$CONF_DIR"
 
 # ---------- DuckDNS ----------
@@ -606,7 +607,7 @@ table inet minideck {
         iifname "lo" accept
         iifname "tailscale0" tcp dport 21118 ct state new log prefix "minideck-rustdesk: " level info
         iifname "tailscale0" accept
-        tcp dport { $PORT, 21118 } drop
+        tcp dport { $PORT, 21118, $APPS_PORT } drop
     }
 }
 EOF
@@ -629,11 +630,11 @@ EOF
 systemctl daemon-reload
 systemctl enable minideck-firewall >/dev/null 2>&1
 systemctl restart minideck-firewall
-echo "From your home network or the internet, MiniDeck (port $PORT) and RustDesk (port 21118) are now blocked."
+echo "From your home network or the internet, MiniDeck (port $PORT), RustDesk (port 21118) and app addresses (port $APPS_PORT) are now blocked."
 
 step "Access rules for your network"
 # Your devices may reach this mini PC only on these ports, and can't reach each other.
-ALLOWED_PORTS=(22 "$PORT" 21118)
+ALLOWED_PORTS=(22 "$PORT" 21118 "$APPS_PORT")
 if [[ -n "$(systemctl list-unit-files jellyfin.service --no-legend 2>/dev/null)" ]]; then
     ALLOWED_PORTS+=(8096)
 fi
@@ -655,7 +656,7 @@ if [[ ! -f "$HS_POLICY" ]] || grep -q '^// Written by MiniDeck' "$HS_POLICY"; th
   "grants": [
     {
       // All of your devices may reach this mini PC on these ports only: SSH, MiniDeck, RustDesk,
-      // Jellyfin if installed, and anything listening on $NET_IP when the installer ran.
+      // app addresses, Jellyfin if installed, and anything listening on $NET_IP when the installer ran.
       // Nothing else is allowed, including device to device.
       "src": ["autogroup:member"],
       "dst": ["minipc"],
@@ -671,6 +672,114 @@ EOF
     echo "Your devices can reach this mini PC on ports ${ALLOWED_PORTS[*]} only, and not each other."
 else
     echo "Keeping your own access rules in $HS_POLICY."
+fi
+
+step "App addresses (HTTPS for your own apps, private network only)"
+# Caddy serves https://APP.NAME.duckdns.org:$APPS_PORT for apps on MiniDeck's Apps page, bound to
+# $NET_IP only. MiniDeck writes the site list; the name and certificate are set up from the
+# Apps page, which runs minideck-apps-domain.
+APPS_CADDY=/etc/caddy/minideck-apps.caddy
+APPS_LEGO_DIR="$CONF_DIR/lego-apps"
+if [[ -f /etc/caddy/Caddyfile ]] && ! grep -q '^# Written by MiniDeck' /etc/caddy/Caddyfile; then
+    warn "/etc/caddy/Caddyfile is your own, so it was left alone and app addresses are off. To use them, add: import $APPS_CADDY"
+else
+    install -d -m 755 /etc/caddy
+    cat > /etc/caddy/Caddyfile <<EOF
+# Written by MiniDeck. Re-running the installer overwrites this file.
+{
+	admin localhost:2019
+	auto_https off
+}
+import $APPS_CADDY
+EOF
+    chmod 644 /etc/caddy/Caddyfile
+    # Caddy refuses to import an empty file, so it always starts with this line.
+    [[ -s "$APPS_CADDY" ]] || echo "# Written by MiniDeck from its Apps page. Changes here are overwritten." > "$APPS_CADDY"
+    chown "$TARGET_USER:$TARGET_USER" "$APPS_CADDY"
+    chmod 644 "$APPS_CADDY"
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq -o Dpkg::Options::=--force-confold caddy >/dev/null
+    systemctl enable caddy >/dev/null 2>&1
+    systemctl restart caddy
+
+    cat > /usr/local/sbin/minideck-apps-cert-installed <<'EOF'
+#!/bin/sh
+# Runs after lego gets or renews the apps certificate (lego passes its paths): hand it to Caddy.
+set -e
+install -d -m 750 -o root -g caddy /etc/caddy/certs
+install -m 640 -o root -g caddy "$LEGO_CERT_PATH" /etc/caddy/certs/apps.crt
+install -m 640 -o root -g caddy "$LEGO_CERT_KEY_PATH" /etc/caddy/certs/apps.key
+systemctl reload caddy
+EOF
+    cat > /usr/local/sbin/minideck-apps-domain <<EOF
+#!/bin/bash
+# Gives MiniDeck's apps HTTPS addresses, https://APP.NAME.duckdns.org:$APPS_PORT, on the private
+# network only. MiniDeck's Apps page runs this with sudo: minideck-apps-domain NAME
+set -euo pipefail
+NAME="\${1:-}"
+[[ "\$NAME" =~ ^[a-z0-9-]{1,63}\$ ]] || { echo "Give just the DuckDNS name, like giet-apps." >&2; exit 1; }
+. $NET_ENV
+if [[ "\$NAME" == "\$DUCKDNS_NAME" ]]; then
+    echo "\$NAME.duckdns.org is your home connection's address. Add a second name at duckdns.org for apps." >&2
+    exit 1
+fi
+NET_IP="\$(tailscale ip -4 | head -n1)"
+echo "Pointing \$NAME.duckdns.org at \$NET_IP, your private network address..."
+RESULT="\$(curl -fsS --max-time 20 "https://www.duckdns.org/update?domains=\$NAME&token=\$DUCKDNS_TOKEN&ip=\$NET_IP" || true)"
+if [[ "\$RESULT" != OK ]]; then
+    echo "DuckDNS didn't accept it (it answered: \${RESULT:-nothing}). Add \$NAME at duckdns.org, signed in to the same account, then try again." >&2
+    exit 1
+fi
+echo "Getting an HTTPS certificate for *.\$NAME.duckdns.org. This takes a minute or two..."
+install -d -m 700 $APPS_LEGO_DIR
+DUCKDNS_TOKEN="\$DUCKDNS_TOKEN" lego --accept-tos --dns duckdns -d "*.\$NAME.duckdns.org" --path $APPS_LEGO_DIR \\
+    run --run-hook /usr/local/sbin/minideck-apps-cert-installed
+echo "\$NAME.duckdns.org" > /etc/caddy/minideck-apps-domain
+chmod 644 /etc/caddy/minideck-apps-domain
+systemctl enable --now minideck-apps-cert-renew.timer >/dev/null 2>&1
+echo "Done. Apps with a port are at https://APP.\$NAME.duckdns.org:$APPS_PORT"
+EOF
+    cat > /usr/local/sbin/minideck-apps-cert-renew <<EOF
+#!/bin/sh
+# Renews the apps certificate when it's due (daily timer).
+set -e
+[ -s /etc/caddy/minideck-apps-domain ] || exit 0
+. $NET_ENV
+export DUCKDNS_TOKEN
+exec lego --accept-tos --dns duckdns -d "*.\$(cat /etc/caddy/minideck-apps-domain)" --path $APPS_LEGO_DIR \\
+    renew --dynamic --renew-hook /usr/local/sbin/minideck-apps-cert-installed
+EOF
+    chmod 700 /usr/local/sbin/minideck-apps-cert-installed /usr/local/sbin/minideck-apps-domain \
+        /usr/local/sbin/minideck-apps-cert-renew
+    cat > /etc/systemd/system/minideck-apps-cert-renew.service <<'EOF'
+[Unit]
+Description=Renew the HTTPS certificate for MiniDeck app addresses
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/minideck-apps-cert-renew
+TimeoutStartSec=30min
+EOF
+    cat > /etc/systemd/system/minideck-apps-cert-renew.timer <<'EOF'
+[Unit]
+Description=Check the app addresses' HTTPS certificate daily and renew it when due
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=1h
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+    systemctl daemon-reload
+    if [[ -s /etc/caddy/minideck-apps-domain ]]; then
+        systemctl enable --now minideck-apps-cert-renew.timer >/dev/null 2>&1
+        echo "App addresses: https://APP.$(cat /etc/caddy/minideck-apps-domain):$APPS_PORT"
+    else
+        echo "Ready. Turn app addresses on from MiniDeck's Apps page."
+    fi
 fi
 
 step "Daily backups"

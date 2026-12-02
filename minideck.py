@@ -87,6 +87,20 @@ DEFAULT_CONFIG = {
     # Email alerts through Gmail. "off" lists the alert kinds (see ALERT_KINDS) turned off.
     "alerts": {"email": "", "app_password": "", "disk_percent": 90, "off": []},
     "alerts_state_file": "/var/lib/minideck/alerts-state.json",
+    # Your own projects, deployed from GitHub on the Apps page. See APP_FIELDS for each entry.
+    "apps": [],
+    # Deploy keys and deploy history.
+    "apps_dir": "/var/lib/minideck/apps",
+    # The HTTPS proxy that gives apps an address (Caddy, set up by the installer).
+    "apps_proxy": {
+        "domain_file": "/etc/caddy/minideck-apps-domain",
+        "caddy_file": "/etc/caddy/minideck-apps.caddy",
+        "cert": "/etc/caddy/certs/apps.crt",
+        "key": "/etc/caddy/certs/apps.key",
+        "port": 8444,
+        "bind": None,                     # None: the mini PC's private network address
+        "reload": ["sudo", "-n", "systemctl", "reload", "caddy"],
+    },
 }
 
 
@@ -149,10 +163,11 @@ def load_config(path):
     return cfg
 
 
-def run(cmd, timeout=15, cwd=None):
+def run(cmd, timeout=15, cwd=None, env=None):
     """Run argv, return (exit code, combined output truncated to MAX_OUTPUT)."""
     try:
-        p = subprocess.run(cmd, capture_output=True, timeout=timeout, cwd=cwd)
+        p = subprocess.run(cmd, capture_output=True, timeout=timeout, cwd=cwd,
+                           env=None if env is None else {**os.environ, **env})
     except FileNotFoundError:
         return 127, f"{cmd[0]}: not found"
     except subprocess.TimeoutExpired:
@@ -461,8 +476,9 @@ eval "$2"
 
 
 class Job:
-    def __init__(self, job_id, label, cmd, cwd, timeout, password=None):
+    def __init__(self, job_id, label, cmd, cwd, timeout, password=None, on_end=None):
         self.id = job_id
+        self.on_end = on_end
         self.label = label
         self.cmd = cmd
         self.cwd = cwd
@@ -532,10 +548,17 @@ class Job:
             except OSError:
                 pass
             shutil.rmtree(self.tmp, ignore_errors=True)
+        status = self._stop_requested or "done"
+        self.code = code
+        self.ended = time.time()
+        if self.on_end:
+            # Before the end is announced, so whoever is following sees what it recorded.
+            try:
+                self.on_end(self, status)
+            except Exception as e:  # the command itself is over; its result must still be shown
+                self._append(f"\n[MiniDeck couldn't record this command's result: {e}]\n")
         with self.cond:
-            self.code = code
-            self.ended = time.time()
-            self.status = self._stop_requested or "done"
+            self.status = status
             self.cond.notify_all()
 
     def stop(self, reason="stopped"):
@@ -586,12 +609,12 @@ class Jobs:
         self._lock = threading.Lock()
         self._jobs = {}
 
-    def start(self, label, cmd, cwd, timeout, password=None):
+    def start(self, label, cmd, cwd, timeout, password=None, on_end=None):
         with self._lock:
             running = sum(1 for j in self._jobs.values() if j.status == "running")
             if running >= JOB_MAX_RUNNING:
                 raise ApiError(429, f"{running} commands are already running; stop one first")
-            job = Job(secrets.token_hex(8), label, cmd, cwd, timeout, password)
+            job = Job(secrets.token_hex(8), label, cmd, cwd, timeout, password, on_end)
             self._jobs[job.id] = job
             finished = sorted((j for j in self._jobs.values() if j.status != "running"), key=lambda j: j.started)
             for old in finished[:max(0, len(finished) - JOB_KEEP)]:
@@ -687,6 +710,301 @@ def read_update_status(cfg):
             return json.load(f)
     except (OSError, ValueError):
         return None
+
+
+# ---------- apps ----------
+APP_NAME_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?")
+COMMIT_RE = re.compile(r"[0-9a-f]{40}")
+# GitHub's published Ed25519 host key (fingerprint SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU).
+# Pinned so a private repo can only be pulled from the real GitHub.
+GITHUB_KNOWN_HOSTS = "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl\n"
+DOCKER = ["sudo", "-n", "docker"]
+APP_HISTORY_KEEP = 10
+APP_KINDS = ("compose", "service")
+
+
+def app_unit(app):
+    return f"minideck-app-{app['name']}.service"
+
+
+def user_systemctl(*args):
+    return ["systemctl", "--user", *args]
+
+
+USER_ENV = {"XDG_RUNTIME_DIR": f"/run/user/{os.getuid()}"}
+
+
+def repo_url(app):
+    if app["private"]:
+        return f"git@github.com:{app['repo']}.git"
+    return f"https://github.com/{app['repo']}.git"
+
+
+def app_key_path(cfg, name):
+    return os.path.join(cfg["apps_dir"], name, "deploy_key")
+
+
+def git_ssh_command(cfg, name):
+    known_hosts = os.path.join(cfg["apps_dir"], "known_hosts")
+    os.makedirs(cfg["apps_dir"], mode=0o700, exist_ok=True)
+    with open(known_hosts, "w") as f:
+        f.write(GITHUB_KNOWN_HOSTS)
+    return shlex.join(["ssh", "-i", app_key_path(cfg, name), "-o", "IdentitiesOnly=yes",
+                       "-o", f"UserKnownHostsFile={known_hosts}", "-o", "StrictHostKeyChecking=yes",
+                       "-o", "BatchMode=yes"])
+
+
+def make_deploy_key(cfg, name):
+    path = app_key_path(cfg, name)
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    if not os.path.exists(path):
+        code, out = run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", f"minideck-{name}", "-f", path])
+        if code != 0:
+            raise ApiError(500, f"couldn't create a deploy key: {out.strip()}")
+    with open(path + ".pub") as f:
+        return f.read().strip()
+
+
+def read_history(cfg, name):
+    try:
+        with open(os.path.join(cfg["apps_dir"], name, "history.json")) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return []
+
+
+def add_history(cfg, name, entry):
+    folder = os.path.join(cfg["apps_dir"], name)
+    os.makedirs(folder, mode=0o700, exist_ok=True)
+    history = ([entry] + read_history(cfg, name))[:APP_HISTORY_KEEP]
+    tmp = os.path.join(folder, "history.json.tmp")
+    with open(tmp, "w") as f:
+        json.dump(history, f)
+    os.replace(tmp, os.path.join(folder, "history.json"))
+
+
+def git_head(directory):
+    code, out = run(["git", "-C", directory, "log", "-1", "--format=%H%x00%s%x00%ct"])
+    if code != 0:
+        return None
+    sha, subject, when = out.strip().split("\0")
+    return {"commit": sha, "subject": subject, "time": int(when)}
+
+
+def deploy_script(cfg, app, commit=None):
+    """The bash that pulls the app's code from GitHub and (re)starts it."""
+    q = shlex.quote
+    d, branch = app["dir"], app["branch"]
+    lines = ["set -euo pipefail", "export GIT_TERMINAL_PROMPT=0"]
+    if app["private"]:
+        lines.append(f"export GIT_SSH_COMMAND={q(git_ssh_command(cfg, app['name']))}")
+    url = repo_url(app)
+    lines += [
+        f"if [ ! -e {q(d)}/.git ]; then",
+        f"  if [ -n \"$(ls -A {q(d)} 2>/dev/null)\" ]; then",
+        f"    echo {q(d + ' already has files but is not a copy of ' + app['repo'] + '. Pick an empty or new folder.')} >&2",
+        "    exit 1",
+        "  fi",
+        f"  echo {q('Downloading ' + app['repo'] + ' for the first time...')}",
+        f"  git clone --quiet --branch {q(branch)} {q(url)} {q(d)}",
+        "fi",
+        f"cd {q(d)}",
+        "if [ -n \"$(git status --porcelain --untracked-files=no)\" ]; then",
+        "  echo 'These files were changed on the mini PC and would be overwritten:' >&2",
+        "  git status --short --untracked-files=no >&2",
+        "  echo 'Commit and push the changes from the mini PC, or undo them with git checkout -- FILE.' >&2",
+        "  exit 1",
+        "fi",
+        f"git remote set-url origin {q(url)}",
+        f"git fetch --quiet origin {q(branch)}",
+        f"git checkout --quiet --detach {q(commit) if commit else 'FETCH_HEAD'}",
+        "echo \"Code: $(git log -1 --format='%h %s')\"",
+    ]
+    if app["kind"] == "compose":
+        compose = shlex.join([*DOCKER, "compose", "--project-directory", d])
+        lines += [
+            "echo 'Building and starting the containers...'",
+            f"{compose} up -d --build --remove-orphans",
+            "sleep 5",
+            f"broken=$({compose} ps -a --format '{{{{.Name}}}} {{{{.State}}}} {{{{.ExitCode}}}}' "
+            "| awk '$2 == \"restarting\" || ($2 == \"exited\" && $3 != 0) {print $1}')",
+            "if [ -n \"$broken\" ]; then",
+            "  echo \"These containers aren't staying up: $broken\" >&2",
+            f"  {compose} logs --no-color --tail 40 >&2",
+            "  exit 1",
+            "fi",
+        ]
+    else:
+        if app["build"]:
+            lines += ["echo 'Building...'", app["build"]]
+        unit = q(app_unit(app))
+        ctl = shlex.join(user_systemctl())
+        lines += [
+            f"export XDG_RUNTIME_DIR={q(USER_ENV['XDG_RUNTIME_DIR'])}",
+            f"{ctl} daemon-reload",
+            f"{ctl} enable --quiet {unit}",
+            f"{ctl} restart {unit}",
+            "sleep 3",
+            f"if ! {ctl} is-active --quiet {unit}; then",
+            "  echo 'The app stopped right after starting. Its last lines:' >&2",
+            f"  journalctl --user -u {unit} -n 40 --no-pager >&2",
+            "  exit 1",
+            "fi",
+        ]
+    lines.append("echo 'Deployed.'")
+    return "\n".join(lines)
+
+
+def write_service_unit(app):
+    """A systemd user service that runs the app's start command in its folder."""
+    unit_dir = os.path.expanduser("~/.config/systemd/user")
+    os.makedirs(unit_dir, exist_ok=True)
+    launcher = os.path.join(unit_dir, f"minideck-app-{app['name']}.sh")
+    with open(launcher, "w") as f:
+        f.write(f"#!/bin/bash\n# Written by MiniDeck for the app {app['name']}.\n"
+                f"cd {shlex.quote(app['dir'])} || exit 1\nexec {app['start']}\n")
+    os.chmod(launcher, 0o700)
+    with open(os.path.join(unit_dir, app_unit(app)), "w") as f:
+        f.write(f"""# Written by MiniDeck for the app {app['name']}.
+[Unit]
+Description={app['name']} (MiniDeck app)
+
+[Service]
+ExecStart=/bin/bash {launcher}
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target
+""")
+
+
+def remove_service_unit(app):
+    run(user_systemctl("disable", "--now", app_unit(app)), timeout=60, env=USER_ENV)
+    unit_dir = os.path.expanduser("~/.config/systemd/user")
+    for name in (app_unit(app), f"minideck-app-{app['name']}.sh"):
+        try:
+            os.remove(os.path.join(unit_dir, name))
+        except FileNotFoundError:
+            pass
+    run(user_systemctl("daemon-reload"), env=USER_ENV)
+
+
+def app_state(app):
+    """running, stopped, partly running, failed, or not deployed."""
+    if not os.path.isdir(app["dir"]):
+        return "not deployed"
+    if app["kind"] == "service":
+        _, out = run(user_systemctl("is-active", app_unit(app)), env=USER_ENV)
+        return {"active": "running", "failed": "failed", "activating": "starting"}.get(out.strip(), "stopped")
+    code, out = run([*DOCKER, "compose", "--project-directory", app["dir"], "ps", "-a", "--format", "json"],
+                    timeout=30)
+    if code != 0:
+        return "unknown"
+    out = out.strip()
+    # Older Compose prints one JSON array, newer prints one object per line.
+    items = json.loads(out) if out.startswith("[") else [json.loads(line) for line in out.splitlines() if line]
+    states = [c.get("State") for c in items]
+    if not states:
+        return "stopped"
+    running = states.count("running")
+    if running == len(states):
+        return "running"
+    if "restarting" in states:
+        return "failed"
+    return "partly running" if running else "stopped"
+
+
+def proxy_domain(cfg):
+    try:
+        with open(cfg["apps_proxy"]["domain_file"]) as f:
+            return f.read().strip() or None
+    except OSError:
+        return None
+
+
+def app_address(cfg, app, domain):
+    if not (domain and app.get("port")):
+        return None
+    return f"https://{app['name']}.{domain}:{cfg['apps_proxy']['port']}"
+
+
+def proxy_config(cfg, domain):
+    p = cfg["apps_proxy"]
+    bind = p["bind"] or tailscale_ip()
+    parts = ["# Written by MiniDeck from its Apps page. Changes here are overwritten.\n"]
+    for app in cfg["apps"]:
+        if app.get("port"):
+            parts.append(f"{app_address(cfg, app, domain)} {{\n\tbind {bind}\n\ttls {p['cert']} {p['key']}\n"
+                         f"\treverse_proxy 127.0.0.1:{app['port']}\n}}\n")
+    return "\n".join(parts)
+
+
+def apply_proxy(cfg):
+    """Rewrites the proxy's site list and reloads it; returns an error message or ""."""
+    domain = proxy_domain(cfg)
+    if not domain:
+        return ""
+    text = proxy_config(cfg, domain)
+    path = cfg["apps_proxy"]["caddy_file"]
+    try:
+        with open(path) as f:
+            if f.read() == text:
+                return ""
+    except FileNotFoundError:
+        pass
+    try:
+        with open(path, "w") as f:
+            f.write(text)
+    except OSError as e:
+        return f"couldn't write {path} ({e.strerror}); run the one-line install command again"
+    code, out = run(cfg["apps_proxy"]["reload"], timeout=60)
+    return "" if code == 0 else f"the proxy didn't accept the new addresses: {out.strip()[-500:]}"
+
+
+def apps_domain_command(name):
+    return f"sudo /usr/local/sbin/minideck-apps-domain {shlex.quote(name)}"
+
+
+def clean_app(body, cfg, existing=None):
+    """Validates an app from the Apps page form; returns the entry to save."""
+    name = existing["name"] if existing else str(body.get("name", "")).strip().lower()
+    if not APP_NAME_RE.fullmatch(name):
+        raise ApiError(400, "name: lowercase letters, numbers and dashes, up to 32 (it becomes part of the address)")
+    if not existing and any(a["name"] == name for a in cfg["apps"]):
+        raise ApiError(409, f"there's already an app called {name}")
+    home = os.path.realpath(os.path.expanduser("~"))
+    folder = os.path.realpath(os.path.expanduser(str(body.get("dir", "")).strip() or f"~/apps/{name}"))
+    if not folder.startswith(home + os.sep):
+        raise ApiError(400, f"the folder must be inside your home folder ({home})")
+    repo = str(body.get("repo", "")).strip().removeprefix("https://github.com/").removesuffix(".git").strip("/")
+    if repo and not REPO_RE.fullmatch(repo):
+        raise ApiError(400, "GitHub repo: owner/name, like RyzeR0it/mailvault")
+    branch = str(body.get("branch", "")).strip() or "main"
+    if not BRANCH_RE.fullmatch(branch) or ".." in branch:
+        raise ApiError(400, "that branch name isn't valid")
+    kind = body.get("kind", "compose")
+    if kind not in APP_KINDS:
+        raise ApiError(400, "kind must be compose or service")
+    start = str(body.get("start", "")).strip()
+    build = str(body.get("build", "")).strip()
+    if "\n" in start or "\n" in build:
+        raise ApiError(400, "start and build commands go on one line (join steps with &&)")
+    if kind == "service" and not start:
+        raise ApiError(400, "a plain app needs a start command, like python3 app.py")
+    port = body.get("port") or None
+    if port is not None:
+        try:
+            port = int(port)
+        except (TypeError, ValueError):
+            raise ApiError(400, "port must be a number")
+        if not 1024 <= port <= 65535 or port in (cfg["port"], cfg["apps_proxy"]["port"]):
+            raise ApiError(400, "port must be between 1024 and 65535, and not MiniDeck's own")
+        if any(a["port"] == port and a["name"] != name for a in cfg["apps"]):
+            raise ApiError(409, "another app already uses that port")
+    return {"name": name, "dir": folder, "repo": repo, "branch": branch, "private": bool(body.get("private")) and bool(repo),
+            "kind": kind, "start": start if kind == "service" else "", "build": build if kind == "service" else "",
+            "port": port}
 
 
 class ApiError(Exception):
@@ -1468,6 +1786,139 @@ class Handler(BaseHTTPRequestHandler):
         self.audit("Started installing Ubuntu updates")
         self.send_json({"id": job.id})
 
+    # -- apps --
+
+    def find_app(self, name):
+        app = next((a for a in self.cfg["apps"] if a["name"] == name), None)
+        if app is None:
+            raise ApiError(404, "no app by that name")
+        return app
+
+    def save_apps(self, apps):
+        if not self.config_path:
+            raise ApiError(500, "MiniDeck was started without a config file, so apps can't be saved")
+        update_config(self.config_path, apps=apps)
+        self.cfg["apps"] = apps
+
+    def app_info(self, app, domain):
+        info = {**app, "address": app_address(self.cfg, app, domain), "state": app_state(app),
+                "code": git_head(app["dir"]) if os.path.isdir(os.path.join(app["dir"], ".git")) else None,
+                "history": read_history(self.cfg, app["name"]), "deploy_key": None}
+        if app["private"]:
+            try:
+                with open(app_key_path(self.cfg, app["name"]) + ".pub") as f:
+                    info["deploy_key"] = f.read().strip()
+            except OSError:
+                pass
+        return info
+
+    def api_apps(self):
+        domain = proxy_domain(self.cfg)
+        self.send_json({"apps": [self.app_info(a, domain) for a in self.cfg["apps"]],
+                        "domain": domain, "home": os.path.realpath(os.path.expanduser("~"))})
+
+    def api_apps_save(self):
+        body = self.read_json()
+        existing = next((a for a in self.cfg["apps"] if a["name"] == body.get("original")), None)
+        if body.get("original") and existing is None:
+            raise ApiError(404, "no app by that name")
+        app = clean_app(body, self.cfg, existing)
+        if app["private"]:
+            make_deploy_key(self.cfg, app["name"])
+        if existing and existing["kind"] == "service" and app["kind"] != "service":
+            remove_service_unit(existing)
+        if app["kind"] == "service":
+            write_service_unit(app)
+        apps = [app if a is existing else a for a in self.cfg["apps"]] if existing else [*self.cfg["apps"], app]
+        self.save_apps(apps)
+        self.audit(f"App {app['name']}: {'settings changed' if existing else 'added'}")
+        error = apply_proxy(self.cfg)
+        self.send_json({"app": self.app_info(app, proxy_domain(self.cfg)), "proxy_error": error})
+
+    def api_apps_remove(self):
+        app = self.find_app(self.read_json().get("name"))
+        if app["kind"] == "service":
+            remove_service_unit(app)
+        shutil.rmtree(os.path.join(self.cfg["apps_dir"], app["name"]), ignore_errors=True)
+        self.save_apps([a for a in self.cfg["apps"] if a is not app])
+        self.audit(f"App {app['name']}: removed from MiniDeck (its folder was kept)")
+        self.send_json({"proxy_error": apply_proxy(self.cfg)})
+
+    def api_apps_deploy(self):
+        body = self.read_json()
+        app = self.find_app(body.get("name"))
+        if not app["repo"]:
+            raise ApiError(400, "this app has no GitHub repo to deploy from")
+        commit = body.get("commit") or None
+        if commit and not COMMIT_RE.fullmatch(commit):
+            raise ApiError(400, "commit must be a full 40-character id")
+        if app["private"] and not os.path.exists(app_key_path(self.cfg, app["name"])):
+            make_deploy_key(self.cfg, app["name"])
+        cfg, name, folder = self.cfg, app["name"], app["dir"]
+
+        def record(job, status):
+            head = git_head(folder)
+            add_history(cfg, name, {"commit": head["commit"] if head else None,
+                                    "subject": head["subject"] if head else "",
+                                    "time": int(job.ended), "ok": status == "done" and job.code == 0})
+        label = f"Roll back {name}" if commit else f"Deploy {name}"
+        job = self.jobs.start(label, deploy_script(self.cfg, app, commit), os.path.expanduser("~"), 1800,
+                              on_end=record)
+        self.audit(f"App {name}: " + (f"rolling back to {commit[:7]}" if commit else "deploying from GitHub"))
+        self.send_json({"id": job.id})
+
+    def api_apps_action(self):
+        body = self.read_json()
+        app, action = self.find_app(body.get("name")), body.get("action")
+        if action not in ("start", "stop", "restart"):
+            raise ApiError(400, "action must be start, stop or restart")
+        if not os.path.isdir(app["dir"]):
+            raise ApiError(409, "deploy it first")
+        if app["kind"] == "service":
+            code, out = run(user_systemctl(action, app_unit(app)), timeout=120, env=USER_ENV)
+        else:
+            verb = {"start": ["up", "-d"], "stop": ["stop"], "restart": ["restart"]}[action]
+            code, out = run([*DOCKER, "compose", "--project-directory", app["dir"], *verb], timeout=300,
+                            cwd=app["dir"])
+        self.audit(f"App {app['name']}: {action}" + ("" if code == 0 else f" (failed, exit {code})"))
+        if code != 0:
+            raise ApiError(502, out.strip()[-2000:] or f"{action} failed")
+        self.send_json({"state": app_state(app)})
+
+    def api_apps_logs(self):
+        q = parse_qs(urlparse(self.path).query)
+        app = self.find_app(q.get("name", [""])[0])
+        try:
+            lines = str(min(max(int(q.get("lines", ["200"])[0]), 10), 2000))
+        except ValueError:
+            raise ApiError(400, "lines must be a number")
+        if app["kind"] == "service":
+            code, out = run(["journalctl", "--user", "-u", app_unit(app), "-n", lines, "--no-pager", "-o", "short-iso"],
+                            env=USER_ENV)
+        else:
+            code, out = run([*DOCKER, "compose", "--project-directory", app["dir"], "logs", "--no-color",
+                             "--tail", lines], timeout=30, cwd=app["dir"])
+        self.send_json({"text": out})
+
+    def api_apps_domain(self):
+        body = self.read_json()
+        name = str(body.get("domain", "")).strip().lower().removesuffix(".duckdns.org")
+        if not re.fullmatch(r"[a-z0-9-]{1,63}", name):
+            raise ApiError(400, "enter just the DuckDNS name, like giet-apps")
+        password = body.get("sudo_password") or None
+        if not password:
+            raise ApiError(400, "enter your Ubuntu password; setting up addresses needs it")
+        cfg = self.cfg
+
+        def publish(job, status):
+            error = apply_proxy(cfg) if job.code == 0 else ""
+            if error:
+                job._append(f"\nThe addresses are set up, but {error}\n")
+        job = self.jobs.start("Set up app addresses", apps_domain_command(name), os.path.expanduser("~"), 600,
+                              password, on_end=publish)
+        self.audit(f"Setting up app addresses under {name}.duckdns.org")
+        self.send_json({"id": job.id})
+
     # -- activity --
 
     def alert_settings(self):
@@ -1563,6 +2014,13 @@ ROUTES = {
     ("GET", "/api/alerts"): (Handler.api_alerts, True),
     ("POST", "/api/alerts"): (Handler.api_alerts_save, True),
     ("POST", "/api/alerts/test"): (Handler.api_alerts_test, True),
+    ("GET", "/api/apps"): (Handler.api_apps, True),
+    ("POST", "/api/apps"): (Handler.api_apps_save, True),
+    ("POST", "/api/apps/remove"): (Handler.api_apps_remove, True),
+    ("POST", "/api/apps/deploy"): (Handler.api_apps_deploy, True),
+    ("POST", "/api/apps/action"): (Handler.api_apps_action, True),
+    ("GET", "/api/apps/logs"): (Handler.api_apps_logs, True),
+    ("POST", "/api/apps/domain"): (Handler.api_apps_domain, True),
     ("GET", "/api/network"): (Handler.api_network, True),
     ("POST", "/api/network/approve"): (Handler.api_network_approve, True),
     ("POST", "/api/network/key"): (Handler.api_network_key, True),
