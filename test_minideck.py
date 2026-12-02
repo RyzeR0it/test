@@ -386,6 +386,8 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(self.request("GET", "/api/update/check")[0], 404)
         self.cfg["update_source"] = {"repo": "owner/repo; rm -rf /", "branch": "main"}
         self.assertEqual(self.request("GET", "/api/update/check")[0], 404)
+        self.cfg["update_source"] = {"repo": "owner/repo\n", "branch": "main"}
+        self.assertEqual(self.request("GET", "/api/update/check")[0], 404)
         self.cfg["update_source"] = {"repo": "owner/repo", "branch": "../x"}
         self.assertEqual(self.request("POST", "/api/update/start", {"sudo_password": "pw"})[0], 404)
         self.cfg["update_source"] = {"repo": "owner/repo", "branch": "minideck"}

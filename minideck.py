@@ -604,15 +604,15 @@ class Jobs:
 
 # ---------- updates ----------
 
-REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
-BRANCH_RE = re.compile(r"^[A-Za-z0-9_./-]+$")
+REPO_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+BRANCH_RE = re.compile(r"[A-Za-z0-9_./-]+")
 RAW_BASE = "https://raw.githubusercontent.com"
 _latest_cache = {"at": 0.0, "key": None, "value": None}
 
 
 def update_source(cfg):
     src = cfg["update_source"]
-    if not src or not REPO_RE.match(src.get("repo", "")) or not BRANCH_RE.match(src.get("branch", "")) \
+    if not src or not REPO_RE.fullmatch(src.get("repo", "")) or not BRANCH_RE.fullmatch(src.get("branch", "")) \
             or ".." in src["branch"]:
         raise ApiError(404, "updates aren't set up; install MiniDeck with the one-line command once")
     return src
