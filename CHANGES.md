@@ -1,0 +1,11 @@
+# MiniDeck changes
+
+The newest version is at the top. MiniDeck shows its notes before you update.
+
+## 2026.12.02
+- Updates from your phone: Overview > MiniDeck > Check for updates.
+- The Command tab is rebuilt: output appears live, a Stop button, `cd` that sticks between commands, one-tap recent commands, and up to 30 minutes per command.
+- sudo works in the Command tab: it asks for your Ubuntu password and remembers it in the open page for 5 minutes, never saved.
+- Quick actions show their output live in the Command tab.
+- You stay signed in when MiniDeck restarts after an update or a reboot.
+- If your phone locks or you switch apps while a command runs, it keeps going and the output is still there when you come back.

@@ -1,0 +1,189 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#E8EBF0" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#1B2330" media="(prefers-color-scheme: dark)">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="apple-mobile-web-app-title" content="MiniDeck">
+<link rel="manifest" href="/manifest.json">
+<link rel="icon" href="/icons/icon-192.png">
+<link rel="apple-touch-icon" href="/icons/apple-touch-icon.png">
+<link rel="stylesheet" href="/app.css">
+<title>MiniDeck</title>
+</head>
+<body>
+
+<section id="login" class="login" hidden>
+  <form id="login-form" class="login-form">
+    <h1>MiniDeck</h1>
+    <label for="password">Password</label>
+    <input id="password" type="password" autocomplete="current-password" required>
+    <div id="code-field" hidden>
+      <label for="code">6-digit code from your authenticator app</label>
+      <input id="code" type="text" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9 ]{6,7}" maxlength="7">
+    </div>
+    <p id="login-error" class="error" role="alert"></p>
+    <button type="submit" class="primary">Sign in</button>
+  </form>
+</section>
+
+<div id="app" class="app" hidden>
+  <nav class="nav" aria-label="Sections">
+    <button data-view="overview" aria-current="page">Overview</button>
+    <button data-view="services">Services</button>
+    <button data-view="files">Files</button>
+    <button data-view="logs">Logs</button>
+    <button data-view="command">Command</button>
+    <button data-view="network">Network</button>
+  </nav>
+
+  <main>
+    <section id="view-overview" class="view">
+      <header class="machine">
+        <h1 id="hostname">&nbsp;</h1>
+        <p id="machine-line" class="muted">&nbsp;</p>
+      </header>
+
+      <div id="meters" class="meters"></div>
+
+      <h2>Remote screen</h2>
+      <div class="remote">
+        <p id="remote-help" class="muted">Open RustDesk on this device, type the address below into the box at the top, connect, and enter your RustDesk password.</p>
+        <dl id="remote-list" class="remote-list"></dl>
+      </div>
+
+      <h2>Quick actions</h2>
+      <div id="actions" class="action-list"></div>
+
+      <h2>Busiest processes</h2>
+      <table class="procs">
+        <thead><tr><th>Process</th><th>User</th><th class="num">CPU %</th><th class="num">Mem %</th></tr></thead>
+        <tbody id="procs"></tbody>
+      </table>
+
+      <h2>MiniDeck</h2>
+      <div class="update-card">
+        <p id="update-line" class="muted">&nbsp;</p>
+        <div class="row-buttons"><button id="update-check">Check for updates</button></div>
+        <div id="update-result" hidden>
+          <p id="update-headline"></p>
+          <div id="update-notes" class="notes"></div>
+          <button id="update-go" class="primary">Update now</button>
+        </div>
+        <div id="update-progress" hidden>
+          <p id="update-state"></p>
+          <pre id="update-log" class="terminal"></pre>
+        </div>
+      </div>
+
+      <h2>Power</h2>
+      <div class="row-buttons">
+        <button data-power="reboot">Restart</button>
+        <button data-power="poweroff" class="danger">Shut down</button>
+        <button id="logout" class="quiet">Sign out</button>
+      </div>
+    </section>
+
+    <section id="view-services" class="view" hidden>
+      <h1>Services</h1>
+      <ul id="services" class="list"></ul>
+      <div id="docker-block" hidden>
+        <h2>Docker containers</h2>
+        <ul id="docker" class="list"></ul>
+      </div>
+    </section>
+
+    <section id="view-files" class="view" hidden>
+      <h1>Files</h1>
+      <div class="file-bar">
+        <select id="root-select" aria-label="Folder"></select>
+        <button id="mkdir">New folder</button>
+        <label class="button primary">Upload<input id="upload" type="file" multiple hidden></label>
+      </div>
+      <nav id="crumbs" class="crumbs" aria-label="Current folder"></nav>
+      <p id="upload-progress" class="muted" hidden></p>
+      <ul id="files" class="list files"></ul>
+    </section>
+
+    <section id="view-logs" class="view" hidden>
+      <h1>Logs</h1>
+      <div class="file-bar">
+        <select id="log-unit" aria-label="Service"></select>
+        <select id="log-lines" aria-label="Lines">
+          <option value="100">Last 100 lines</option>
+          <option value="300" selected>Last 300 lines</option>
+          <option value="1000">Last 1000 lines</option>
+        </select>
+        <button id="log-refresh" class="primary">Refresh</button>
+      </div>
+      <pre id="log-output" class="terminal"></pre>
+      <ul id="activity-list" class="list" hidden></ul>
+    </section>
+
+    <section id="view-command" class="view" hidden>
+      <div class="console-head">
+        <h1>Command</h1>
+        <button id="console-clear" class="quiet">Clear</button>
+      </div>
+      <div id="console" class="console"></div>
+      <div id="recent" class="recent" aria-label="Recent commands"></div>
+      <form id="cmd-form" class="prompt-bar">
+        <span id="cmd-cwd" class="prompt-cwd" title="Current folder">~ $</span>
+        <input id="cmd" type="text" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"
+               enterkeyhint="go" placeholder="Type a command" aria-label="Command">
+        <button type="submit" class="primary">Run</button>
+      </form>
+      <p class="muted fine">Runs as you on the mini PC, up to 30 minutes per command. Commands that use sudo ask for your Ubuntu password; this page remembers it for 5 minutes and never saves it. For full-screen programs like nano or top, use the remote screen.</p>
+    </section>
+
+    <section id="view-network" class="view" hidden>
+      <h1>Network</h1>
+      <p id="net-intro" class="muted"></p>
+
+      <div id="net-body">
+        <h2>Devices</h2>
+        <ul id="net-nodes" class="list"></ul>
+
+        <h2>Approve a phone or tablet</h2>
+        <p class="muted">In the Tailscale app, choose <b>Use an alternate server</b>, enter <b class="net-url"></b>, and log in. It shows a page with a code starting <b>hskey-authreq</b> (sometimes inside a <code>headscale auth register</code> command). Copy the code, the link, or the whole command and paste it here; there's no need to run the command yourself.</p>
+        <form id="net-approve" class="cmd-form">
+          <input id="net-code" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="Code or link from the device">
+          <button type="submit" class="primary">Approve</button>
+        </form>
+
+        <h2>Add a computer</h2>
+        <p class="muted">Creates a key that works once and expires in an hour. Run the command it shows on the new computer after installing Tailscale.</p>
+        <button id="net-key" class="primary">Create join key</button>
+        <div id="net-key-out" class="join" hidden>
+          <p class="sub">Windows (PowerShell)</p>
+          <pre id="net-cmd-win" class="terminal"></pre>
+          <button class="quiet" data-copy="net-cmd-win">Copy</button>
+          <p class="sub">Linux or Mac</p>
+          <pre id="net-cmd-nix" class="terminal"></pre>
+          <button class="quiet" data-copy="net-cmd-nix">Copy</button>
+        </div>
+      </div>
+    </section>
+  </main>
+</div>
+
+<dialog id="pw-dialog" class="sheet">
+  <form method="dialog" id="pw-form">
+    <h2 id="pw-title">Ubuntu password</h2>
+    <p id="pw-text" class="muted"></p>
+    <input id="pw-input" type="password" autocomplete="current-password" aria-label="Ubuntu password">
+    <div class="row-buttons">
+      <button value="ok" id="pw-ok" class="primary">Run</button>
+      <button value="skip" id="pw-skip" class="quiet">Run without it</button>
+      <button value="cancel" class="quiet" formnovalidate>Cancel</button>
+    </div>
+  </form>
+</dialog>
+
+<div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+<script src="/app.js"></script>
+</body>
+</html>
