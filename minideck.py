@@ -666,6 +666,21 @@ def update_command(src, user):
     ]) + " && echo 'Update started. MiniDeck will restart in a minute or two.'"
 
 
+# Ubuntu's own updates. The install runs apt-get through the installer's sudo rule.
+OS_UPGRADE_CMD = ("sudo -n apt-get update -qq && "
+                  "sudo -n apt-get -y -o Dpkg::Options::=--force-confold upgrade")
+APT_INST_RE = re.compile(r"^Inst (\S+) (?:\[[^\]]*\] )?\((\S+)", re.M)
+REBOOT_REQUIRED_FILE = "/var/run/reboot-required"
+
+
+def apt_upgrades():
+    """What `apt-get upgrade` would install: [(package, new version)]. Simulated, so no root needed."""
+    code, out = run(["apt-get", "-s", "upgrade"], timeout=120)
+    if code != 0:
+        raise ApiError(502, f"apt-get couldn't list updates: {out.strip()[-300:]}")
+    return APT_INST_RE.findall(out)
+
+
 def read_update_status(cfg):
     try:
         with open(cfg["update_status_file"]) as f:
@@ -987,7 +1002,7 @@ class Alerts:
             self.notify("certificate", f"HTTPS certificate {detail}",
                         f"The certificate for {hs['server_url']} {detail}. It normally renews by itself. "
                         "To renew it now, run sudo systemctl start minideck-cert-renew in MiniDeck's "
-                        "Command tab. Devices can't connect once it expires.")
+                        "Command page. Devices can't connect once it expires.")
         self.state["cert_problem"] = problem
 
 
@@ -1439,6 +1454,20 @@ class Handler(BaseHTTPRequestHandler):
             log = out if code == 0 else ""
         self.send_json({"version": VERSION, "status": status, "log": log[-20000:]})
 
+    def api_os_updates(self):
+        code, out = run(["sudo", "-n", "apt-get", "update", "-qq"], timeout=300)
+        packages = apt_upgrades()
+        self.send_json({
+            "packages": [{"name": n, "version": v} for n, v in packages],
+            "refreshed": code == 0,
+            "restart_needed": os.path.exists(REBOOT_REQUIRED_FILE),
+        })
+
+    def api_os_updates_install(self):
+        job = self.jobs.start("Install Ubuntu updates", OS_UPGRADE_CMD, os.path.expanduser("~"), 1800)
+        self.audit("Started installing Ubuntu updates")
+        self.send_json({"id": job.id})
+
     # -- activity --
 
     def alert_settings(self):
@@ -1529,6 +1558,8 @@ ROUTES = {
     ("GET", "/api/update/check"): (Handler.api_update_check, True),
     ("POST", "/api/update/start"): (Handler.api_update_start, True),
     ("GET", "/api/update/progress"): (Handler.api_update_progress, True),
+    ("GET", "/api/os-updates"): (Handler.api_os_updates, True),
+    ("POST", "/api/os-updates/install"): (Handler.api_os_updates_install, True),
     ("GET", "/api/alerts"): (Handler.api_alerts, True),
     ("POST", "/api/alerts"): (Handler.api_alerts_save, True),
     ("POST", "/api/alerts/test"): (Handler.api_alerts_test, True),

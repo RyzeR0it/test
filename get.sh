@@ -13,7 +13,7 @@ BRANCH="${MINIDECK_BRANCH:-minideck}"
 STATUS=/var/lib/minideck/update-status.json
 UPDATE=0
 [[ "${1:-}" == --update ]] && UPDATE=1
-# Without a terminal (MiniDeck's Command tab) there's no one to answer the installer's
+# Without a terminal (MiniDeck's Command page) there's no one to answer the installer's
 # questions, so an existing install is updated with its saved settings instead.
 if [[ $UPDATE == 0 ]] && ! { : < /dev/tty; } 2>/dev/null; then
     if [[ ! -f /etc/minideck/config.json ]]; then

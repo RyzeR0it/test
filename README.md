@@ -7,7 +7,7 @@ Control your always-on Ubuntu mini PC, which has no screen attached, from your W
 | **Your private network** | [Headscale](https://github.com/juanfont/headscale) on the mini PC, with its own built-in relay. Your devices use the normal Tailscale apps, pointed at your server instead of Tailscale's. No Tailscale account, and traffic never goes through Tailscale's servers. Most things you build that expect Tailscale keep working; see [Using it from your own projects](#using-it-from-your-own-projects) for the exceptions. |
 | **DuckDNS** | A free name such as `yourname.duckdns.org` that follows your home IP when it changes. It also proves to Let's Encrypt that the name is yours, so the HTTPS certificate needs no open ports. |
 | **Virtual monitor + RustDesk** | The mini PC is told a 1920×1080 monitor is plugged into an empty video port, so it draws a real desktop with nothing attached. [RustDesk](https://rustdesk.com) shows and controls that desktop from your PC or iPhone, like TeamViewer, connecting directly over your private network. |
-| **MiniDeck app** | A control panel you install like an app: CPU, memory, disk and temperature; start, stop and restart services and Docker containers; files; logs; one-off commands; quick actions; restart and shut down; and a **Network** tab to approve, rename and remove devices. |
+| **MiniDeck app** | A control panel you install like an app: CPU, memory, disk and temperature; start, stop and restart services and Docker containers; files; logs; one-off commands; quick actions; restart and shut down; and a **Network** page to approve, rename and remove devices. |
 
 MiniDeck itself is one Python file plus a web page. It uses no extra packages and about 25 MB of RAM.
 
@@ -70,9 +70,13 @@ Android works the same way with the Tailscale and RustDesk apps from Google Play
 
 ## Updating MiniDeck
 
-On the **Overview** tab, under **MiniDeck**, tap **Check for updates**. If there's a newer version, it shows what changed. Tap **Update now** and enter your Ubuntu password. The update downloads from GitHub and installs in the background; MiniDeck restarts partway through (you stay signed in) and the page reloads when it's done. You can lock your phone meanwhile: open MiniDeck again and the progress picks up where it was.
+On the **Overview** page, under **Updates**, tap **Check for updates**. It checks MiniDeck and Ubuntu together.
+
+**MiniDeck:** if there's a newer version, it shows what changed. Tap **Update MiniDeck** and enter your Ubuntu password. The update downloads from GitHub and installs in the background; MiniDeck restarts partway through (you stay signed in) and the page reloads when it's done. You can lock your phone meanwhile: open MiniDeck again and the progress picks up where it was.
 
 The update runs the same installer as the first install, in a mode that asks no questions. Your passwords, 2FA, devices and settings are kept.
+
+**Ubuntu:** it lists the packages with updates waiting. Tap **Install Ubuntu updates** to install them; the progress shows in the card, and it keeps going if you lock your phone. If Ubuntu needs a restart to finish, the card says so; use **Restart** under Power.
 
 If an update fails, the log shows where. MiniDeck itself usually keeps running; if it doesn't, run the one-line install command above again from a terminal.
 
@@ -80,7 +84,7 @@ Updates only come from that GitHub branch, and only when you tap Update and ente
 
 ## Alerts
 
-MiniDeck can email you when something needs attention, so you hear about it while you're away. On the **Overview** tab, under **Alerts**, tap **Set up email alerts**:
+MiniDeck can email you when something needs attention, so you hear about it while you're away. On the **Overview** page, under **Alerts**, tap **Set up email alerts**:
 
 1. Enter your Gmail address.
 2. Create an app password at **myaccount.google.com/apppasswords** (your Google account needs 2-Step Verification for that page to appear), name it MiniDeck, and paste the 16 letters.
@@ -93,7 +97,7 @@ What it watches, once a minute:
 | Alert | When |
 |---|---|
 | Disk almost full | The main disk crosses the level you set (90% unless you change it), and again when it's back under |
-| A service stops, or starts again | A service on the Services tab stops or fails, or comes back. Starting, stopping or restarting it yourself in MiniDeck doesn't send one |
+| A service stops, or starts again | A service on the Services page stops or fails, or comes back. Starting, stopping or restarting it yourself in MiniDeck doesn't send one |
 | A new device joins your network | Any device appears in Headscale that wasn't there before |
 | 5 wrong sign-ins | 5 wrong passwords or codes for MiniDeck within 5 minutes, with the device they came from |
 | The mini PC restarts | After a restart or a power cut |
@@ -113,10 +117,10 @@ Settings live in `/etc/minideck/config.json`. After editing it, run `sudo system
 
 | Key | Meaning |
 |---|---|
-| `services` | systemd units shown on the Services tab. Only these can be started, stopped or restarted. |
-| `file_roots` | Folders the Files tab can open. Anything outside them is refused, including through symlinks. |
-| `actions` | Buttons on the Overview tab. Each one is `{"id", "label", "cmd"}`, plus optional `"confirm": true` and `"timeout"` in seconds (default 120). `cmd` runs with bash as your user. |
-| `allow_shell` | `false` blocks the Command tab. Commands typed there are refused with an error. Quick actions still run. |
+| `services` | systemd units shown on the Services page. Only these can be started, stopped or restarted. |
+| `file_roots` | Folders the Files page can open. Anything outside them is refused, including through symlinks. |
+| `actions` | Buttons under Quick actions on the Overview page. Each one is `{"id", "label", "cmd"}`, plus optional `"confirm": true` and `"timeout"` in seconds (default 120). `cmd` runs with bash as your user. |
+| `allow_shell` | `false` blocks the Command page. Commands typed there are refused with an error. Quick actions still run. |
 | `port` | Default `8765`. |
 
 The installer manages `bind`, `allowed_networks`, `headscale` and `remote`, and resets them on each run. `totp_secret` holds the 2FA key; use the `2fa-setup` and `2fa-off` commands rather than editing it. `protected_services` lists services that can be restarted but not stopped from MiniDeck (default: `headscale` and `tailscaled`, which carry your connection).
@@ -155,13 +159,13 @@ sudo systemctl restart minideck
 - **Automatic login:** anyone who plugs a keyboard and monitor into the mini PC gets your desktop until it locks. That's the trade-off for seeing the desktop remotely with no screen attached.
 - **MiniDeck uses plain HTTP inside the private network.** The WireGuard tunnel already encrypts all traffic between your devices, but browsers can't see that, so they label the page "Not secure".
 - **Certificates renew themselves.** A daily check renews the HTTPS certificate when it's due and restarts Headscale with it (a few seconds' blip).
-- **Keep Headscale and the Tailscale apps updated.** Headscale is the one piece facing the internet. "Install updates" in MiniDeck updates the Tailscale client on the mini PC. For a new Headscale release, change `HEADSCALE_VERSION` at the top of `install.sh` and run it again; check the release notes first, because the config format sometimes changes. Keep the Tailscale app current on every device too.
+- **Keep Headscale and the Tailscale apps updated.** Headscale is the one piece facing the internet. **Install Ubuntu updates** (Overview > Updates) also updates the Tailscale client on the mini PC. For a new Headscale release, change `HEADSCALE_VERSION` at the top of `install.sh` and run it again; check the release notes first, because the config format sometimes changes. Keep the Tailscale app current on every device too.
 - **Don't turn on Tailscale SSH, Serve or Funnel.** Most 2026 Tailscale security problems were in those features. Nothing here uses them.
 - **DuckDNS controls your name.** If someone took over your DuckDNS account, they could point the name elsewhere and break your access (they still couldn't get into your network). Use two-factor login on the account you sign in with, and don't share the token.
-- **Sudo rule:** the installer lets your user run `systemctl`, `journalctl`, `apt-get` and `docker` as root without a password, so MiniDeck can restart services and install updates. That makes your account effectively root without a password. Delete `/etc/sudoers.d/minideck` if you don't want that. Service control, logs, the activity log's RustDesk entries, Docker, updates, and Restart/Shut down will stop working; status, files, the Command tab and the Network tab keep working.
+- **Sudo rule:** the installer lets your user run `systemctl`, `journalctl`, `apt-get` and `docker` as root without a password, so MiniDeck can restart services and install updates. That makes your account effectively root without a password. Delete `/etc/sudoers.d/minideck` if you don't want that. Service control, logs, the activity log's RustDesk entries, Docker, updates, and Restart/Shut down will stop working; status, files, the Command page and the Network page keep working.
 - **Alerts:** the Gmail app password is saved in `/etc/minideck/config.json`, which only your account can read, and it's in the nightly backups. An app password can do more than send mail, so if the mini PC or a backup is ever lost, delete it at myaccount.google.com/apppasswords.
-- The Command tab runs anything you type, as your user. Set `"allow_shell": false` if you don't need it.
-- **sudo in the Command tab:** your Ubuntu password is kept only in the open page, for 5 minutes. For each command it's handed to sudo through a temporary file only your account can read, deleted when the command ends. It's never written to the activity log, and the log notes which commands used it.
+- The Command page runs anything you type, as your user. Set `"allow_shell": false` if you don't need it.
+- **sudo in the Command page:** your Ubuntu password is kept only in the open page, for 5 minutes. For each command it's handed to sudo through a temporary file only your account can read, deleted when the command ends. It's never written to the activity log, and the log notes which commands used it.
 
 ## Backups
 
@@ -188,7 +192,7 @@ Everything runs on the mini PC and your home internet, so if either goes down, y
 | RustDesk says "No displays" or shows black | Check the virtual monitor came up after the reboot: `cat /sys/class/drm/card*-HDMI-A-1/status` should say `connected`. If it says `disconnected`, a $5–10 HDMI dummy plug in that port does the same job. Also check `loginctl list-sessions` shows your user on `seat0`, and `systemctl status rustdesk`. |
 | MiniDeck says "connect through your private network" | That device isn't connected. Open the Tailscale app and turn it on. |
 | Services show "Not installed on this machine" | The unit name in `services` is wrong. List real names with `systemctl list-units --type=service`. |
-| Network tab shows an error | Check `systemctl status headscale` and `journalctl -u headscale -n 50`. |
+| Network page shows an error | Check `systemctl status headscale` and `journalctl -u headscale -n 50`. |
 | Certificate problems | `sudo systemctl start minideck-cert-renew` runs the renewal now; `journalctl -u minideck-cert-renew` shows what happened. |
 
 ## Uninstall

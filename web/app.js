@@ -122,17 +122,42 @@ const loaders = {
 function showView(name) {
   currentView = name;
   document.querySelectorAll(".nav button").forEach((b) => {
-    if (b.dataset.view === name) b.setAttribute("aria-current", "page");
-    else b.removeAttribute("aria-current");
+    if (b.dataset.view === name) {
+      b.setAttribute("aria-current", "page");
+      $("#view-title").textContent = b.textContent;
+    } else b.removeAttribute("aria-current");
   });
   document.querySelectorAll(".view").forEach((v) => { v.hidden = v.id !== `view-${name}`; });
+  window.scrollTo(0, 0);
   stopPolling();
   loaders[name]();
   if (name === "overview") startPolling();
 }
 
+const menuOpen = () => document.body.classList.contains("menu-open");
+
+function setMenu(open) {
+  document.body.classList.toggle("menu-open", open);
+  $("#menu-toggle").setAttribute("aria-expanded", String(open));
+  $("#menu-toggle span").textContent = open ? "Close" : "Menu";
+  $("#menu-backdrop").hidden = !open;
+  if (open) $("#nav-menu [aria-current]").focus();
+}
+
+$("#menu-toggle").addEventListener("click", () => setMenu(!menuOpen()));
+$("#menu-backdrop").addEventListener("click", () => setMenu(false));
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && menuOpen()) {
+    setMenu(false);
+    $("#menu-toggle").focus();
+  }
+});
+
 document.querySelectorAll(".nav button").forEach((b) =>
-  b.addEventListener("click", () => showView(b.dataset.view)));
+  b.addEventListener("click", () => {
+    setMenu(false);
+    showView(b.dataset.view);
+  }));
 
 function startPolling() {
   stopPolling();
@@ -725,6 +750,8 @@ $("#console-clear").addEventListener("click", () => {
 // ---------- updates ----------
 
 let latestVersion = "";
+let installedVersion = "";
+let updateSource = null;
 
 function renderNotes(text) {
   const items = text.split("\n").map((l) => l.trim()).filter(Boolean);
@@ -736,21 +763,96 @@ function renderNotes(text) {
 async function loadUpdateInfo() {
   let u;
   try { u = await api("/api/update"); } catch { return; }
+  installedVersion = u.version;
+  updateSource = u.source;
   $("#update-line").textContent = u.source
-    ? `Version ${u.version}, updates from github.com/${u.source.repo} (${u.source.branch}).`
-    : `Version ${u.version}. To turn on updates, install once with the one-line command in the README.`;
-  $("#update-check").hidden = !u.source;
+    ? `Version ${u.version}.`
+    : `Version ${u.version}. Updates aren't set up; install once with the one-line command in the README.`;
   if (u.status && u.status.state === "running") watchUpdate();
+  followOsInstall();
+}
+
+function showMiniDeckCheck(result) {
+  if (result.status === "rejected") {
+    $("#update-line").textContent = `Version ${installedVersion}. Couldn't check: ${result.reason.message}.`;
+    return;
+  }
+  const r = result.value;
+  if (!r) return;
+  latestVersion = r.latest;
+  $("#update-line").textContent = r.newer
+    ? `Version ${r.version}. Version ${r.latest} is available.`
+    : `Version ${r.version}, the latest.`;
+  $("#update-result").hidden = !r.newer;
+  $("#update-headline").textContent = `What's new in ${r.latest}:`;
+  $("#update-notes").replaceChildren(...(r.notes ? [renderNotes(r.notes)] : []));
+}
+
+function showOsCheck(result) {
+  if (result.status === "rejected") {
+    $("#os-line").textContent = `Couldn't check: ${result.reason.message}.`;
+    $("#os-result").hidden = true;
+    return;
+  }
+  const r = result.value;
+  const n = r.packages.length;
+  let line = n ? `${n} update${n === 1 ? "" : "s"} ready.` : "Up to date.";
+  if (!r.refreshed) line += " The package list couldn't be refreshed, so this may be out of date.";
+  if (r.restart_needed) line += " Restart the mini PC to finish earlier updates.";
+  $("#os-line").textContent = line;
+  $("#os-result").hidden = !n;
+  $("#os-summary").textContent = `Show the ${n === 1 ? "package" : `${n} packages`}`;
+  $("#os-list").replaceChildren(...r.packages.map((p) =>
+    el("li", {}, el("span", {}, p.name), el("span", { class: "muted" }, p.version))));
 }
 
 $("#update-check").addEventListener("click", () => withButton($("#update-check"), async () => {
-  const r = await api("/api/update/check");
-  latestVersion = r.latest;
-  $("#update-result").hidden = !r.newer;
-  if (!r.newer) { toast(`You're on the latest version (${r.version}).`); return; }
-  $("#update-headline").textContent = `Version ${r.latest} is available. You have ${r.version}.`;
-  $("#update-notes").replaceChildren(...(r.notes ? [renderNotes(r.notes)] : []));
+  $("#os-line").textContent = "Checking…";
+  const [mini, os] = await Promise.allSettled([
+    updateSource ? api("/api/update/check") : Promise.resolve(null),
+    api("/api/os-updates"),
+  ]);
+  showMiniDeckCheck(mini);
+  showOsCheck(os);
 }));
+
+let followingOs = false;
+async function followOsJob(id) {
+  if (followingOs) return;
+  followingOs = true;
+  $("#os-result").hidden = true;
+  $("#os-progress").hidden = false;
+  $("#os-state").textContent = "Installing Ubuntu updates…";
+  const log = $("#os-log");
+  log.textContent = "";
+  try {
+    const job = await streamJob(id, 0, (data) => {
+      log.append(data);
+      log.scrollTop = log.scrollHeight;
+    });
+    if (!job) {
+      $("#os-state").textContent = "Lost track of the install. Its output is on the Command page.";
+      return;
+    }
+    $("#os-state").textContent = job.code === 0 ? "Ubuntu updates installed." : "The install failed. The log above shows where.";
+    if (job.code === 0) showOsCheck(...await Promise.allSettled([api("/api/os-updates")]));
+  } finally { followingOs = false; }
+}
+
+async function followOsInstall() {
+  const { jobs } = await api("/api/shell/jobs").catch(() => ({ jobs: [] }));
+  const job = jobs.find((j) => j.label === "Install Ubuntu updates" && j.status === "running");
+  if (job) followOsJob(job.id);
+}
+
+$("#os-install").addEventListener("click", () => {
+  const n = $("#os-list").children.length;
+  if (!confirm(`Install ${n} Ubuntu update${n === 1 ? "" : "s"}? Some services may restart for a moment.`)) return;
+  withButton($("#os-install"), async () => {
+    const r = await api("/api/os-updates/install", { method: "POST" });
+    await followOsJob(r.id);
+  });
+});
 
 $("#update-go").addEventListener("click", async () => {
   const password = await askPassword({
@@ -765,7 +867,7 @@ $("#update-go").addEventListener("click", async () => {
     const job = await streamJob(r.id, 0, () => {});
     if (!job || job.code !== 0) {
       toast(job && job.sudo_wrong_password ? "That password wasn't accepted."
-        : "The update couldn't start. Its output is on the Command tab.", true);
+        : "The update couldn't start. Its output is on the Command page.", true);
       return;
     }
     $("#update-result").hidden = true;
@@ -798,8 +900,6 @@ async function watchUpdate() {
   }
   watching = false;
 }
-
-// ---------- network ----------
 
 // ---------- alerts ----------
 
@@ -855,6 +955,8 @@ $("#alerts-off").addEventListener("click", () => withButton($("#alerts-off"), as
   $("#alerts-setup").open = false;
   toast("Alerts turned off.");
 }));
+
+// ---------- network ----------
 
 function ago(seconds) {
   if (!seconds) return "never";

@@ -435,6 +435,52 @@ class ServerTest(unittest.TestCase):
             minideck._latest_cache.update(at=0.0, key=None)
             raw.shutdown()
 
+    APT_SIMULATION = """NOTE: This is only a simulation!
+      apt-get needs root privileges for real execution.
+Reading package lists...
+The following packages will be upgraded:
+  libexpat1 linux-firmware
+Inst libexpat1 [2.6.1-2ubuntu0.6] (2.6.1-2ubuntu0.8 Ubuntu:24.04/noble-updates [amd64])
+Inst linux-firmware [20240318.git3b128b60-0ubuntu2.11] (20240318.git3b128b60-0ubuntu2.14 Ubuntu:24.04/noble-updates [amd64]) []
+Inst libnew2 (1.0-1 Ubuntu:24.04/noble-updates [amd64])
+Conf libexpat1 (2.6.1-2ubuntu0.8 Ubuntu:24.04/noble-updates [amd64])
+"""
+
+    def test_os_updates_lists_what_apt_would_install(self):
+        calls = []
+
+        def fake_run(cmd, timeout=15, cwd=None):
+            calls.append(cmd)
+            if cmd[:3] == ["sudo", "-n", "apt-get"]:
+                return 1, "sudo: a password is required"
+            return 0, self.APT_SIMULATION
+        reboot = os.path.join(self.tmp.name, "reboot-required")
+        self.login()
+        with mock.patch.object(minideck, "run", fake_run), \
+                mock.patch.object(minideck, "REBOOT_REQUIRED_FILE", reboot):
+            code, r = self.request("GET", "/api/os-updates")
+            self.assertEqual(code, 200)
+            self.assertEqual(r["packages"], [
+                {"name": "libexpat1", "version": "2.6.1-2ubuntu0.8"},
+                {"name": "linux-firmware", "version": "20240318.git3b128b60-0ubuntu2.14"},
+                {"name": "libnew2", "version": "1.0-1"}])
+            self.assertEqual((r["refreshed"], r["restart_needed"]), (False, False))
+            self.assertEqual(calls, [["sudo", "-n", "apt-get", "update", "-qq"], ["apt-get", "-s", "upgrade"]])
+            open(reboot, "w").close()
+            self.assertTrue(self.request("GET", "/api/os-updates")[1]["restart_needed"])
+        with mock.patch.object(minideck, "run", lambda cmd, timeout=15, cwd=None: (100, "E: dpkg was interrupted")):
+            code, r = self.request("GET", "/api/os-updates")
+            self.assertEqual(code, 502)
+            self.assertIn("dpkg was interrupted", r["error"])
+
+    def test_os_updates_install_runs_as_a_job(self):
+        # A stand-in command, so this test never upgrades the machine running it.
+        self.login()
+        with mock.patch.object(minideck, "OS_UPGRADE_CMD", "echo upgrade-would-run"):
+            end, text = self.run_job({}, "/api/os-updates/install")
+        self.assertEqual((text.strip(), end["label"], end["code"]), ("upgrade-would-run", "Install Ubuntu updates", 0))
+        self.assertIn("Started installing Ubuntu updates", [e["event"] for e in self.request("GET", "/api/activity")[1]])
+
     def test_update_start_runs_the_update_command_as_a_job(self):
         # A stand-in command, so this test never starts a real update on the machine running it.
         self.cfg["update_source"] = {"repo": "o/r", "branch": "b"}

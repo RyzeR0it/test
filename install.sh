@@ -493,11 +493,6 @@ else:
         "services": services,
         "file_roots": [os.environ["HOME_DIR"]],
         "actions": [
-            {"id": "check-updates", "label": "Check for updates",
-             "cmd": "sudo -n apt-get update -qq && apt list --upgradable 2>/dev/null", "timeout": 300},
-            {"id": "install-updates", "label": "Install updates", "confirm": True,
-             "cmd": "sudo -n apt-get update -qq && sudo -n apt-get -y -o Dpkg::Options::=--force-confold upgrade",
-             "timeout": 1800},
             {"id": "disk-usage", "label": "Disk usage",
              "cmd": "df -h -x tmpfs -x squashfs -x devtmpfs -x efivarfs", "timeout": 30},
         ],
@@ -507,6 +502,8 @@ else:
 # Settings this installer owns are refreshed on every run; your own edits to the rest are kept.
 if os.environ.get("MINIDECK_REPO") and os.environ.get("MINIDECK_BRANCH"):
     cfg["update_source"] = {"repo": os.environ["MINIDECK_REPO"], "branch": os.environ["MINIDECK_BRANCH"]}
+# Ubuntu updates moved to the Updates card on the Overview page.
+cfg["actions"] = [a for a in cfg.get("actions", []) if a.get("id") not in ("check-updates", "install-updates")]
 if "/var/backups/minideck" not in cfg.setdefault("file_roots", []):
     cfg["file_roots"].append("/var/backups/minideck")
 svc = cfg.setdefault("services", [])
@@ -678,7 +675,7 @@ fi
 
 step "Daily backups"
 install -m 755 "$SRC_DIR/backup.py" /usr/local/sbin/minideck-backup
-# Readable by your user so MiniDeck's Files tab can offer them for download; they contain keys, so not by others.
+# Readable by your user so MiniDeck's Files page can offer them for download; they contain keys, so not by others.
 install -d -m 750 -o root -g "$TARGET_USER" /var/backups/minideck
 cat > /etc/systemd/system/minideck-backup.service <<EOF
 [Unit]
@@ -703,7 +700,7 @@ EOF
 systemctl daemon-reload
 systemctl enable --now minideck-backup.timer >/dev/null 2>&1
 systemctl start minideck-backup.service || warn "The first backup failed. See: journalctl -u minideck-backup"
-echo "Backed up to /var/backups/minideck (daily, newest 14 kept). Download one from MiniDeck's Files tab now and then."
+echo "Backed up to /var/backups/minideck (daily, newest 14 kept). Download one from MiniDeck's Files page now and then."
 
 if command -v ufw >/dev/null && ufw status | grep -q "Status: active"; then
     ufw allow "$NET_PORT/tcp" >/dev/null
@@ -729,7 +726,7 @@ Add your Windows PC first. Install Tailscale from tailscale.com/download, then i
   & "C:\\Program Files\\Tailscale\\tailscale.exe" up --reset --force-reauth --login-server=$SERVER_URL --authkey=$WIN_KEY
 
 That key works once and expires in 1 hour. After that, open MiniDeck on the PC and use its
-Network tab to approve your iPhone and anything else. README.md has the steps.
+Network page to approve your iPhone and anything else. README.md has the steps.
 EOF
 if [[ "${NEEDS_REBOOT:-0}" == 1 ]]; then
     echo
