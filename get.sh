@@ -5,6 +5,7 @@
 #     curl -fsSL https://raw.githubusercontent.com/RyzeR0it/test/minideck/get.sh | sudo bash
 #
 #   Updates: MiniDeck's Update button runs this with --update, which asks no questions.
+#   Run without a terminal on an installed mini PC, it updates the same way.
 set -euo pipefail
 
 REPO="${MINIDECK_REPO:-RyzeR0it/test}"
@@ -12,6 +13,15 @@ BRANCH="${MINIDECK_BRANCH:-minideck}"
 STATUS=/var/lib/minideck/update-status.json
 UPDATE=0
 [[ "${1:-}" == --update ]] && UPDATE=1
+# Without a terminal (MiniDeck's Command tab) there's no one to answer the installer's
+# questions, so an existing install is updated with its saved settings instead.
+if [[ $UPDATE == 0 ]] && ! { : < /dev/tty; } 2>/dev/null; then
+    if [[ ! -f /etc/minideck/config.json ]]; then
+        echo "The first install asks questions, so run it in a terminal (SSH, or Terminal on the mini PC)." >&2
+        exit 1
+    fi
+    UPDATE=1
+fi
 
 if [[ $EUID -ne 0 ]]; then
     echo "Run it with sudo: curl -fsSL https://raw.githubusercontent.com/$REPO/$BRANCH/get.sh | sudo bash" >&2
