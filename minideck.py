@@ -4,6 +4,7 @@
 import argparse
 import base64
 import codecs
+import email.message
 import getpass
 import hashlib
 import hmac
@@ -17,7 +18,9 @@ import shlex
 import select
 import shutil
 import signal
+import smtplib
 import socket
+import ssl
 import struct
 import subprocess
 import sys
@@ -81,6 +84,9 @@ DEFAULT_CONFIG = {
     "update_source": None,
     "update_status_file": "/var/lib/minideck/update-status.json",
     "remote": {"rustdesk": False},
+    # Email alerts through Gmail. "off" lists the alert kinds (see ALERT_KINDS) turned off.
+    "alerts": {"email": "", "app_password": "", "disk_percent": 90, "off": []},
+    "alerts_state_file": "/var/lib/minideck/alerts-state.json",
 }
 
 
@@ -776,6 +782,215 @@ class Sessions:
             return True
 
 
+# ---------- email alerts ----------
+SMTP_HOST = "smtp.gmail.com"
+SMTP_PORT = 465
+ALERT_KINDS = {
+    "disk": "The disk is almost full",
+    "services": "A service stops, or starts again",
+    "devices": "A new device joins your network",
+    "sign_in": "5 wrong sign-ins to MiniDeck within 5 minutes",
+    "restart": "The mini PC restarts",
+    "certificate": "The HTTPS certificate is near expiry",
+}
+BOOT_ID_FILE = "/proc/sys/kernel/random/boot_id"
+CERT_WARN_DAYS = 14
+CERT_CHECK_EVERY = 12 * 3600
+EXPECTED_CHANGE_SECONDS = 120
+EMAIL_RE = re.compile(r"[^@\s]+@[^@\s]+\.[^@\s]+")
+
+
+def smtp_context():
+    return ssl.create_default_context()
+
+
+def send_email(address, app_password, subject, body):
+    msg = email.message.EmailMessage()
+    msg["From"] = msg["To"] = address
+    msg["Subject"] = subject
+    msg.set_content(body)
+    with smtplib.SMTP_SSL(SMTP_HOST, SMTP_PORT, context=smtp_context(), timeout=20) as smtp:
+        smtp.login(address, app_password)
+        smtp.send_message(msg)
+
+
+def describe_email_error(e):
+    if isinstance(e, smtplib.SMTPAuthenticationError):
+        return "Gmail rejected the address or app password"
+    if isinstance(e, smtplib.SMTPException):
+        return f"Gmail refused the email: {e}"
+    return f"couldn't reach Gmail ({getattr(e, 'strerror', None) or e})"
+
+
+def cert_expiry(server_url):
+    """Seconds until the certificate served at server_url expires (raises ssl/OSError)."""
+    u = urlparse(server_url)
+    with socket.create_connection((u.hostname, u.port or 443), timeout=10) as sock:
+        with ssl.create_default_context().wrap_socket(sock, server_hostname=u.hostname) as tls:
+            not_after = tls.getpeercert()["notAfter"]
+    return ssl.cert_time_to_seconds(not_after) - time.time()
+
+
+class Alerts:
+    """Watches the mini PC once a minute and emails when something changes.
+
+    Alerts fire on changes only (a service going down, then coming back), and the last
+    known state is saved so a restart of MiniDeck doesn't repeat or miss them.
+    """
+
+    def __init__(self, cfg, activity):
+        self.cfg = cfg
+        self.activity = activity
+        self.state_path = cfg["alerts_state_file"]
+        self.state = {}
+        try:
+            with open(self.state_path) as f:
+                self.state = json.load(f)
+        except (OSError, ValueError):
+            pass
+        self.last_error = ""
+        self.last_sent = None
+        self._expected = {}        # service name -> time a change was asked for in MiniDeck
+        self._cert_checked = 0.0
+        self._lock = threading.Lock()
+
+    def settings(self):
+        return {**DEFAULT_CONFIG["alerts"], **(self.cfg.get("alerts") or {})}
+
+    def configured(self):
+        s = self.settings()
+        return bool(s["email"] and s["app_password"])
+
+    def enabled(self, kind):
+        return self.configured() and kind not in self.settings()["off"]
+
+    def send(self, subject, body):
+        """Send now; returns an error message, or "" on success."""
+        s = self.settings()
+        port = self.cfg["port"]
+        footer = f"\n\nMiniDeck: http://{tailscale_ip() or 'the mini PC'}:{port}\n"
+        try:
+            send_email(s["email"], s["app_password"], f"MiniDeck: {subject}", body + footer)
+        except (smtplib.SMTPException, OSError) as e:
+            self.last_error = describe_email_error(e)
+            sys.stderr.write(f"alert not sent ({subject}): {self.last_error}\n")
+            return self.last_error
+        self.last_error = ""
+        self.last_sent = time.time()
+        self.activity.add("MiniDeck", "", f"Alert emailed: {subject}")
+        return ""
+
+    def notify(self, kind, subject, body):
+        if self.enabled(kind):
+            threading.Thread(target=self.send, args=(subject, body), daemon=True).start()
+
+    def expect_change(self, service):
+        self._expected[service] = time.time()
+
+    def _save(self):
+        try:
+            tmp = self.state_path + ".tmp"
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w") as f:
+                json.dump(self.state, f)
+            os.replace(tmp, self.state_path)
+        except OSError as e:
+            sys.stderr.write(f"could not save alert state: {e}\n")
+
+    def check(self):
+        with self._lock:
+            self._check_restart()
+            self._check_disk()
+            self._check_services()
+            self._check_devices()
+            self._check_certificate()
+            self._save()
+
+    def _check_restart(self):
+        try:
+            with open(BOOT_ID_FILE) as f:
+                boot = f.read().strip()
+        except OSError:
+            return
+        if self.state.get("boot_id") not in (None, boot):
+            self.notify("restart", "the mini PC restarted",
+                        f"The mini PC started up at {time.strftime('%Y-%m-%d %H:%M', time.localtime())}, "
+                        "after a restart or a power cut.")
+        self.state["boot_id"] = boot
+
+    def _check_disk(self):
+        usage = shutil.disk_usage("/")
+        percent = 100 * (usage.total - usage.free) / usage.total
+        high = percent >= self.settings()["disk_percent"]
+        was_high = self.state.get("disk_high")
+        if high and not was_high:
+            self.notify("disk", f"disk {percent:.0f}% full",
+                        f"The mini PC's disk is {percent:.0f}% full; {usage.free / 1024 ** 3:.1f} GB left.")
+        elif was_high and not high:
+            self.notify("disk", "disk space is back to normal",
+                        f"The disk is {percent:.0f}% full now; {usage.free / 1024 ** 3:.1f} GB left.")
+        self.state["disk_high"] = high
+
+    def _check_services(self):
+        before = self.state.get("services", {})
+        now = {}
+        for svc in service_states(self.cfg["services"]):
+            if not svc["loaded"]:
+                continue
+            name, active = svc["name"], svc["active"]
+            if active not in ("active", "inactive", "failed"):
+                # Starting or stopping: keep the last settled state until it settles.
+                now[name] = before.get(name, active)
+                continue
+            now[name] = active
+            was = before.get(name)
+            asked = time.time() - self._expected.get(name, 0) < EXPECTED_CHANGE_SECONDS
+            if was == "active" and active != "active" and not asked:
+                how = "failed" if active == "failed" else "stopped"
+                self.notify("services", f"{name} {how}",
+                            f"The {name} service {how}. Its log is in MiniDeck under Logs.")
+            elif was in ("inactive", "failed") and active == "active" and not asked:
+                self.notify("services", f"{name} is running again", f"The {name} service is running again.")
+        self.state["services"] = now
+
+    def _check_devices(self):
+        if not self.cfg["headscale"]:
+            return
+        try:
+            nodes = network_nodes(self.cfg)
+        except ApiError:
+            return
+        known = self.state.get("nodes")
+        if known is not None:
+            for n in nodes:
+                if str(n["id"]) not in known:
+                    ips = ", ".join(n["ips"])
+                    self.notify("devices", f"{n['name']} joined your network",
+                                f"A new device, {n['name']} ({ips}), joined your network. "
+                                "If that wasn't you, remove it in MiniDeck under Network.")
+        self.state["nodes"] = [str(n["id"]) for n in nodes]
+
+    def _check_certificate(self):
+        hs = self.cfg["headscale"]
+        if not hs or time.time() - self._cert_checked < CERT_CHECK_EVERY:
+            return
+        self._cert_checked = time.time()
+        try:
+            left = cert_expiry(hs["server_url"])
+            problem, detail = ("expiring", f"expires in {left / 86400:.0f} days") \
+                if left < CERT_WARN_DAYS * 86400 else ("", "")
+        except ssl.SSLCertVerificationError as e:
+            problem, detail = "invalid", f"isn't valid ({e.verify_message})"
+        except OSError:
+            return
+        if problem and problem != self.state.get("cert_problem"):
+            self.notify("certificate", f"HTTPS certificate {detail}",
+                        f"The certificate for {hs['server_url']} {detail}. It normally renews by itself. "
+                        "To renew it now, run sudo systemctl start minideck-cert-renew in MiniDeck's "
+                        "Command tab. Devices can't connect once it expires.")
+        self.state["cert_problem"] = problem
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "MiniDeck"
     cfg = None
@@ -783,6 +998,8 @@ class Handler(BaseHTTPRequestHandler):
     activity = None
     devices = None
     jobs = None
+    alerts = None
+    config_path = None
 
     def audit(self, event):
         ip = self.client_address[0]
@@ -905,6 +1122,12 @@ class Handler(BaseHTTPRequestHandler):
         if not ok:
             self.sessions.record_failure()
             self.audit("Sign-in failed")
+            if self.sessions.login_blocked():
+                ip = self.client_address[0]
+                self.alerts.notify("sign_in", "5 wrong sign-ins",
+                                   f"5 wrong sign-ins to MiniDeck came from {self.devices.name(ip)} ({ip}). "
+                                   "Sign-in is paused for 5 minutes. If that wasn't you, change your MiniDeck "
+                                   "password and turn on 2FA if it's off.")
             raise ApiError(401, "wrong password or code" if self.cfg["totp_secret"] else "wrong password")
         token = self.sessions.create()
         cookie = f"md_session={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={SESSION_TTL}"
@@ -942,6 +1165,7 @@ class Handler(BaseHTTPRequestHandler):
             raise ApiError(400, "action must be start, stop or restart")
         if action == "stop" and name in self.cfg["protected_services"]:
             raise ApiError(403, f"stopping {name} would cut off remote access, including this page; restart it instead")
+        self.alerts.expect_change(name)
         code, out = run(["sudo", "-n", "systemctl", action, name], timeout=60)
         self.audit(f"Service {name}: {action}" + ("" if code == 0 else f" (failed, exit {code})"))
         self.send_json({"code": code, "output": out})
@@ -1217,6 +1441,58 @@ class Handler(BaseHTTPRequestHandler):
 
     # -- activity --
 
+    def alert_settings(self):
+        s = self.alerts.settings()
+        return {
+            "email": s["email"],
+            "password_set": bool(s["app_password"]),
+            "disk_percent": s["disk_percent"],
+            "kinds": [{"id": k, "label": label, "on": k not in s["off"]} for k, label in ALERT_KINDS.items()],
+            "last_error": self.alerts.last_error,
+            "last_sent": self.alerts.last_sent,
+        }
+
+    def api_alerts(self):
+        self.send_json(self.alert_settings())
+
+    def api_alerts_save(self):
+        body = self.read_json()
+        s = self.alerts.settings()
+        address = str(body.get("email", "")).strip()
+        if address and not EMAIL_RE.fullmatch(address):
+            raise ApiError(400, "that doesn't look like an email address")
+        app_password = "".join(str(body.get("app_password") or "").split()) or s["app_password"]
+        if not address:
+            app_password = ""
+        elif not re.fullmatch(r"[A-Za-z]{16}", app_password or ""):
+            raise ApiError(400, "a Gmail app password is 16 letters; create one at myaccount.google.com/apppasswords")
+        try:
+            percent = int(body.get("disk_percent", s["disk_percent"]))
+        except (TypeError, ValueError):
+            raise ApiError(400, "disk warning level must be a number")
+        if not 50 <= percent <= 99:
+            raise ApiError(400, "disk warning level must be between 50 and 99 percent")
+        off = body.get("off", s["off"])
+        if not isinstance(off, list) or not set(off) <= set(ALERT_KINDS):
+            raise ApiError(400, "unknown alert kind")
+        alerts = {"email": address, "app_password": app_password, "disk_percent": percent, "off": off}
+        if not self.config_path:
+            raise ApiError(500, "MiniDeck was started without a config file, so settings can't be saved")
+        update_config(self.config_path, alerts=alerts)
+        self.cfg["alerts"] = alerts
+        self.alerts.last_error = ""
+        self.audit("Alert settings changed" if address else "Alerts turned off")
+        self.send_json(self.alert_settings())
+
+    def api_alerts_test(self):
+        if not self.alerts.configured():
+            raise ApiError(400, "save your Gmail address and app password first")
+        error = self.alerts.send("test email", "This is a test. Alerts from MiniDeck will arrive like this.")
+        if error:
+            raise ApiError(502, error)
+        self.audit("Test alert sent")
+        self.send_json(self.alert_settings())
+
     def api_activity(self):
         entries = self.activity.recent(300) + rustdesk_connections(300, self.devices)
         # Sort oldest first (stable, so same-second entries keep the order they happened in), then flip.
@@ -1253,6 +1529,9 @@ ROUTES = {
     ("GET", "/api/update/check"): (Handler.api_update_check, True),
     ("POST", "/api/update/start"): (Handler.api_update_start, True),
     ("GET", "/api/update/progress"): (Handler.api_update_progress, True),
+    ("GET", "/api/alerts"): (Handler.api_alerts, True),
+    ("POST", "/api/alerts"): (Handler.api_alerts_save, True),
+    ("POST", "/api/alerts/test"): (Handler.api_alerts_test, True),
     ("GET", "/api/network"): (Handler.api_network, True),
     ("POST", "/api/network/approve"): (Handler.api_network_approve, True),
     ("POST", "/api/network/key"): (Handler.api_network_key, True),
@@ -1261,19 +1540,31 @@ ROUTES = {
 }
 
 
-def make_server(cfg, bind=None, port=None):
+def make_server(cfg, bind=None, port=None, config_path=None):
     cfg["allowed_networks"] = [ipaddress.ip_network(str(n)) for n in cfg["allowed_networks"]]
+    activity = ActivityLog(cfg["activity_log"])
     handler = type("BoundHandler", (Handler,), {"cfg": cfg, "sessions": Sessions(cfg["sessions_file"]),
-                                                "activity": ActivityLog(cfg["activity_log"]),
-                                                "devices": DeviceNames(cfg), "jobs": Jobs()})
+                                                "activity": activity, "devices": DeviceNames(cfg),
+                                                "jobs": Jobs(), "alerts": Alerts(cfg, activity),
+                                                "config_path": config_path})
     return ThreadingHTTPServer((bind or cfg["bind"], port if port is not None else cfg["port"]), handler)
+
+
+def watch(alerts, interval=60):
+    while True:
+        try:
+            alerts.check()
+        except Exception as e:  # keep watching; one bad reading shouldn't end alerts for good
+            sys.stderr.write(f"alert check failed: {e!r}\n")
+        time.sleep(interval)
 
 
 def cmd_serve(args):
     cfg = load_config(args.config)
     if not cfg["password_hash"]:
         sys.exit(f"No password set. Run: {sys.argv[0]} set-password --config {args.config}")
-    server = make_server(cfg)
+    server = make_server(cfg, config_path=args.config)
+    threading.Thread(target=watch, args=(server.RequestHandlerClass.alerts,), daemon=True).start()
     host, port = server.server_address[:2]
     print(f"MiniDeck listening on http://{host}:{port}", flush=True)
     try:

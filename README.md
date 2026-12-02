@@ -78,6 +78,29 @@ If an update fails, the log shows where. MiniDeck itself usually keeps running; 
 
 Updates only come from that GitHub branch, and only when you tap Update and enter your password, so treat push access to the repository like a key to the mini PC.
 
+## Alerts
+
+MiniDeck can email you when something needs attention, so you hear about it while you're away. On the **Overview** tab, under **Alerts**, tap **Set up email alerts**:
+
+1. Enter your Gmail address.
+2. Create an app password at **myaccount.google.com/apppasswords** (your Google account needs 2-Step Verification for that page to appear), name it MiniDeck, and paste the 16 letters.
+3. Choose what to be told about, tap **Save**, then **Send a test email**.
+
+The emails come from your own address to your own address, so they land in Gmail like any other mail and notify you on your phone the same way.
+
+What it watches, once a minute:
+
+| Alert | When |
+|---|---|
+| Disk almost full | The main disk crosses the level you set (90% unless you change it), and again when it's back under |
+| A service stops, or starts again | A service on the Services tab stops or fails, or comes back. Starting, stopping or restarting it yourself in MiniDeck doesn't send one |
+| A new device joins your network | Any device appears in Headscale that wasn't there before |
+| 5 wrong sign-ins | 5 wrong passwords or codes for MiniDeck within 5 minutes, with the device they came from |
+| The mini PC restarts | After a restart or a power cut |
+| HTTPS certificate near expiry | Under 14 days left, or the certificate isn't valid (checked twice a day) |
+
+Each alert is sent once when something changes, not every minute while it stays that way. If an email can't be sent, the Alerts card says why.
+
 ## Using it from your own projects
 
 Your devices run the real Tailscale client, so `tailscale ip`, `tailscale status`, `tailscale ping`, auth keys, tailnet IPs (`100.64.x.x`) and MagicDNS names (`device.home.arpa`) behave as they do on Tailscale's service. To join a server or script non-interactively, create a key in MiniDeck (**Network > Add a computer**) and run `tailscale up --reset --force-reauth --login-server=https://yourname.duckdns.org:8443 --authkey=KEY`.
@@ -136,6 +159,7 @@ sudo systemctl restart minideck
 - **Don't turn on Tailscale SSH, Serve or Funnel.** Most 2026 Tailscale security problems were in those features. Nothing here uses them.
 - **DuckDNS controls your name.** If someone took over your DuckDNS account, they could point the name elsewhere and break your access (they still couldn't get into your network). Use two-factor login on the account you sign in with, and don't share the token.
 - **Sudo rule:** the installer lets your user run `systemctl`, `journalctl`, `apt-get` and `docker` as root without a password, so MiniDeck can restart services and install updates. That makes your account effectively root without a password. Delete `/etc/sudoers.d/minideck` if you don't want that. Service control, logs, the activity log's RustDesk entries, Docker, updates, and Restart/Shut down will stop working; status, files, the Command tab and the Network tab keep working.
+- **Alerts:** the Gmail app password is saved in `/etc/minideck/config.json`, which only your account can read, and it's in the nightly backups. An app password can do more than send mail, so if the mini PC or a backup is ever lost, delete it at myaccount.google.com/apppasswords.
 - The Command tab runs anything you type, as your user. Set `"allow_shell": false` if you don't need it.
 - **sudo in the Command tab:** your Ubuntu password is kept only in the open page, for 5 minutes. For each command it's handed to sudo through a temporary file only your account can read, deleted when the command ends. It's never written to the activity log, and the log notes which commands used it.
 

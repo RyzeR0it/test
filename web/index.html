@@ -79,6 +79,30 @@
         </div>
       </div>
 
+      <h2>Alerts</h2>
+      <div class="update-card alerts-card">
+        <p id="alerts-line" class="muted">&nbsp;</p>
+        <p id="alerts-error" class="error" hidden></p>
+        <details id="alerts-setup">
+          <summary id="alerts-summary">Set up email alerts</summary>
+          <form id="alerts-form" class="stack">
+            <label for="alerts-email">Your Gmail address</label>
+            <input id="alerts-email" type="email" autocomplete="email" autocapitalize="off" spellcheck="false">
+            <label for="alerts-pass">Gmail app password</label>
+            <input id="alerts-pass" type="password" autocomplete="off" autocapitalize="off" spellcheck="false">
+            <p class="muted fine">Create one at <b>myaccount.google.com/apppasswords</b> (it needs 2-Step Verification turned on), name it MiniDeck, and paste the 16 letters here. It's separate from your Google password, and you can delete it there any time. MiniDeck emails you from your own address.</p>
+            <fieldset id="alerts-kinds"><legend>Email me when</legend></fieldset>
+            <label for="alerts-disk">Disk counts as almost full at</label>
+            <div class="inline-field"><input id="alerts-disk" type="number" min="50" max="99" inputmode="numeric"> %</div>
+            <div class="row-buttons">
+              <button type="submit" class="primary">Save</button>
+              <button type="button" id="alerts-test">Send a test email</button>
+              <button type="button" id="alerts-off" class="quiet">Turn off alerts</button>
+            </div>
+          </form>
+        </details>
+      </div>
+
       <h2>Power</h2>
       <div class="row-buttons">
         <button data-power="reboot">Restart</button>

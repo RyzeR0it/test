@@ -65,7 +65,7 @@ button.danger { color: var(--fail); border-color: var(--fail); }
 button.quiet { border-color: transparent; background: transparent; color: var(--muted); }
 button:disabled { opacity: 0.5; cursor: default; }
 :focus-visible { outline: 2px solid var(--action); outline-offset: 2px; }
-input[type=text], input[type=password], select {
+input[type=text], input[type=password], input[type=email], input[type=number], select {
   min-height: 40px;
   padding: 0 0.75rem;
   border: 1px solid var(--line);
@@ -293,6 +293,15 @@ dialog.sheet p { margin: 0; overflow-wrap: anywhere; }
 .update-card { display: grid; gap: 0.75rem; padding: 1rem; background: var(--surface); border: 1px solid var(--line); border-radius: 12px; }
 .update-card p { margin: 0; }
 .update-card #update-result, .update-card #update-progress { display: grid; gap: 0.6rem; }
+.alerts-card summary { cursor: pointer; color: var(--action); font-weight: 600; min-height: 40px; display: flex; align-items: center; }
+.stack { display: grid; gap: 0.5rem; margin-top: 0.5rem; }
+.stack .fine { margin-top: 0; }
+.stack fieldset { border: 0; padding: 0; margin: 0.5rem 0; display: grid; gap: 0.35rem; }
+.stack legend { font-weight: 600; margin-bottom: 0.35rem; padding: 0; }
+.check { display: flex; align-items: center; gap: 0.6rem; min-height: 36px; }
+.check input { width: 20px; height: 20px; margin: 0; accent-color: var(--action); }
+.inline-field { display: flex; align-items: center; gap: 0.5rem; }
+.inline-field input { width: 5.5rem; }
 .notes ul { margin: 0; padding-left: 1.2rem; }
 .notes li + li { margin-top: 0.25rem; }
 #update-log { max-height: 16rem; }

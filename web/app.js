@@ -208,6 +208,7 @@ async function loadStatus() {
 async function loadOverview() {
   loadStatus();
   loadUpdateInfo();
+  loadAlerts();
   try {
     const actions = await api("/api/actions");
     $("#actions").replaceChildren(...(actions.length ? actions.map((a) => {
@@ -799,6 +800,61 @@ async function watchUpdate() {
 }
 
 // ---------- network ----------
+
+// ---------- alerts ----------
+
+function showAlerts(a) {
+  const on = Boolean(a.email && a.password_set);
+  $("#alerts-line").textContent = on
+    ? `Emailing ${a.email}. Last alert: ${ago(a.last_sent)}.`
+    : "Off. Set them up to get an email when something on the mini PC needs you.";
+  $("#alerts-error").hidden = !a.last_error;
+  $("#alerts-error").textContent = a.last_error ? `The last alert didn't send: ${a.last_error}.` : "";
+  $("#alerts-summary").textContent = on ? "Change alerts" : "Set up email alerts";
+  $("#alerts-test").hidden = !on;
+  $("#alerts-off").hidden = !on;
+  $("#alerts-email").value = a.email;
+  $("#alerts-pass").value = "";
+  $("#alerts-pass").placeholder = a.password_set ? "Saved. Leave blank to keep it." : "16 letters";
+  $("#alerts-disk").value = a.disk_percent;
+  $("#alerts-kinds").replaceChildren(el("legend", {}, "Email me when"), ...a.kinds.map((k) => {
+    const box = el("input", { type: "checkbox", value: k.id });
+    box.checked = k.on;
+    return el("label", { class: "check" }, box, k.label);
+  }));
+}
+
+async function loadAlerts() {
+  try { showAlerts(await api("/api/alerts")); } catch { /* the overview shows its own errors */ }
+}
+
+$("#alerts-form").addEventListener("submit", (e) => {
+  e.preventDefault();
+  const button = e.submitter || $("#alerts-form button[type=submit]");
+  withButton(button, async () => {
+    const off = [...$("#alerts-kinds").querySelectorAll("input:not(:checked)")].map((b) => b.value);
+    const a = await api("/api/alerts", { method: "POST", body: {
+      email: $("#alerts-email").value.trim(), app_password: $("#alerts-pass").value,
+      disk_percent: Number($("#alerts-disk").value), off,
+    } });
+    showAlerts(a);
+    toast("Alerts saved. Send a test email to check they arrive.");
+  });
+});
+
+$("#alerts-test").addEventListener("click", () => withButton($("#alerts-test"), async () => {
+  try {
+    showAlerts(await api("/api/alerts/test", { method: "POST" }));
+    toast(`Test email sent to ${$("#alerts-email").value}.`);
+  } finally { loadAlerts(); }
+}));
+
+$("#alerts-off").addEventListener("click", () => withButton($("#alerts-off"), async () => {
+  if (!confirm("Turn off email alerts? This also removes the saved app password.")) return;
+  showAlerts(await api("/api/alerts", { method: "POST", body: { email: "" } }));
+  $("#alerts-setup").open = false;
+  toast("Alerts turned off.");
+}));
 
 function ago(seconds) {
   if (!seconds) return "never";

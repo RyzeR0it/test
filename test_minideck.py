@@ -1,15 +1,21 @@
+import base64
+import email
 import http.client
 import json
 import os
+import queue
 import re
 import shutil
 import signal
+import socketserver
+import ssl
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 import minideck
 
@@ -35,9 +41,13 @@ class ServerTest(unittest.TestCase):
             "actions": [{"id": "echo", "label": "Echo", "cmd": "echo action-ran; exit 3"}],
             "activity_log": os.path.join(self.tmp.name, "activity.log"),
             "sessions_file": os.path.join(self.tmp.name, "sessions.json"),
+            "alerts_state_file": os.path.join(self.tmp.name, "alerts-state.json"),
         }
         self.cfg = cfg
-        self.server = minideck.make_server(cfg, "127.0.0.1", 0)
+        self.config_path = os.path.join(self.tmp.name, "config.json")
+        with open(self.config_path, "w") as f:
+            json.dump(cfg, f)
+        self.server = minideck.make_server(cfg, "127.0.0.1", 0, config_path=self.config_path)
         self.port = self.server.server_address[1]
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.cookie = ""
@@ -742,10 +752,6 @@ unix_socket: {cls.tmp}/hs.sock
             self.assertEqual(self.request("POST", "/api/network/remove", {"id": bad})[0], 400, repr(bad))
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class BackupTest(unittest.TestCase):
     def test_backup_contents_database_copy_and_retention(self):
         import sqlite3
@@ -865,3 +871,243 @@ class SudoTest(unittest.TestCase):
         self.assertEqual(events[-1]["status"], "stopped")
         leftover = subprocess.run(["pgrep", "-u", "root", "-f", "^sleep 60$"], capture_output=True, text=True)
         self.assertEqual(leftover.stdout.strip(), "")
+
+
+GMAIL_APP_PASSWORD = "abcdefghijklmnop"
+
+
+class FakeGmailHandler(socketserver.StreamRequestHandler):
+    """Just enough SMTP over TLS for smtplib: AUTH PLAIN, MAIL, RCPT, DATA."""
+
+    def setup(self):
+        self.request = self.server.tls.wrap_socket(self.request, server_side=True)
+        super().setup()
+
+    def finish(self):
+        super().finish()
+        self.request.close()
+
+    def say(self, line):
+        self.wfile.write(line.encode() + b"\r\n")
+
+    def handle(self):
+        self.say("220 fake gmail")
+        authed = False
+        while line := self.rfile.readline().decode().rstrip("\r\n"):
+            cmd = line.split(" ", 1)[0].upper()
+            if cmd == "EHLO":
+                self.say("250-fake gmail")
+                self.say("250 AUTH PLAIN")
+            elif cmd == "AUTH":
+                _, user, password = base64.b64decode(line.split()[2]).decode().split("\0")
+                authed = password == self.server.password
+                self.say("235 accepted" if authed else "535 5.7.8 Username and Password not accepted")
+            elif cmd == "MAIL":
+                self.say("250 ok" if authed else "530 authenticate first")
+            elif cmd == "DATA":
+                self.say("354 go ahead")
+                data = []
+                while (part := self.rfile.readline()) not in (b".\r\n", b""):
+                    data.append(part)
+                self.server.inbox.put(email.message_from_bytes(b"".join(data)))
+                self.say("250 queued")
+            elif cmd == "QUIT":
+                self.say("221 bye")
+                return
+            else:
+                self.say("250 ok")
+
+
+class FakeGmail(socketserver.ThreadingTCPServer):
+    daemon_threads = True
+
+    def __init__(self, cert, key):
+        self.tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        self.tls.load_cert_chain(cert, key)
+        self.password = GMAIL_APP_PASSWORD
+        self.inbox = queue.Queue()
+        super().__init__(("127.0.0.1", 0), FakeGmailHandler)
+
+
+class AlertTest(ServerTest.__base__):
+    """Email alerts, against a fake Gmail that checks the login and records each message."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.certdir = tempfile.TemporaryDirectory()
+        cls.cert = os.path.join(cls.certdir.name, "cert.pem")
+        cls.key = os.path.join(cls.certdir.name, "key.pem")
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2",
+                        "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1",
+                        "-keyout", cls.key, "-out", cls.cert], check=True, capture_output=True)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.certdir.cleanup()
+
+    setUp = ServerTest.setUp
+    tearDown = ServerTest.tearDown
+    request = ServerTest.request
+    login = ServerTest.login
+
+    def start_gmail(self):
+        gmail = FakeGmail(self.cert, self.key)
+        threading.Thread(target=gmail.serve_forever, daemon=True).start()
+        self.addCleanup(gmail.server_close)
+        self.addCleanup(gmail.shutdown)
+        for patch in (mock.patch.object(minideck, "SMTP_HOST", "127.0.0.1"),
+                      mock.patch.object(minideck, "SMTP_PORT", gmail.server_address[1]),
+                      mock.patch.object(minideck, "smtp_context",
+                                        lambda: ssl.create_default_context(cafile=self.cert))):
+            patch.start()
+            self.addCleanup(patch.stop)
+        return gmail
+
+    def subjects(self, gmail, expected):
+        """Waits for `expected` emails, then makes sure no more arrive."""
+        got = [gmail.inbox.get(timeout=10)["Subject"] for _ in range(expected)]
+        time.sleep(0.5)
+        extra = [m["Subject"] for m in list(gmail.inbox.queue)]
+        self.assertEqual(extra, [], "unexpected extra email")
+        return sorted(got)
+
+    def save(self, **fields):
+        return self.request("POST", "/api/alerts", fields)
+
+    def test_settings_are_checked_and_the_app_password_never_sent_back(self):
+        self.login()
+        code, r = self.request("GET", "/api/alerts")
+        self.assertEqual((code, r["email"], r["password_set"]), (200, "", False))
+        self.assertEqual({k["id"] for k in r["kinds"]}, set(minideck.ALERT_KINDS))
+        self.assertEqual(self.save(email="not-an-address")[0], 400)
+        self.assertEqual(self.save(email="me@gmail.com", app_password="short")[0], 400)
+        self.assertEqual(self.save(email="me@gmail.com")[0], 400)
+        self.assertEqual(self.save(email="me@gmail.com", app_password="abcd efgh ijkl mnop", disk_percent=40)[0], 400)
+        self.assertEqual(self.save(email="me@gmail.com", app_password="abcd efgh ijkl mnop", off=["nope"])[0], 400)
+
+        code, r = self.save(email="me@gmail.com", app_password="abcd efgh ijkl mnop", off=["disk"])
+        self.assertEqual((code, r["password_set"]), (200, True))
+        self.assertNotIn(GMAIL_APP_PASSWORD, json.dumps(r))
+        self.assertFalse(next(k for k in r["kinds"] if k["id"] == "disk")["on"])
+        with open(self.config_path) as f:
+            self.assertEqual(json.load(f)["alerts"]["app_password"], GMAIL_APP_PASSWORD)
+        self.assertEqual(os.stat(self.config_path).st_mode & 0o777, 0o600)
+
+        # Changing other settings keeps the saved app password; clearing the address removes both.
+        code, r = self.save(email="me@gmail.com", disk_percent=80)
+        self.assertEqual((code, r["password_set"], r["disk_percent"]), (200, True, 80))
+        code, r = self.save(email="")
+        self.assertEqual((code, r["password_set"]), (200, False))
+        self.assertEqual(self.request("POST", "/api/alerts/test")[0], 400)
+
+    def test_test_email_logs_in_to_gmail_and_reports_a_wrong_app_password(self):
+        gmail = self.start_gmail()
+        self.login()
+        self.save(email="me@gmail.com", app_password=GMAIL_APP_PASSWORD)
+        code, r = self.request("POST", "/api/alerts/test")
+        self.assertEqual(code, 200, r)
+        msg = gmail.inbox.get(timeout=10)
+        self.assertEqual((msg["From"], msg["To"], msg["Subject"]), ("me@gmail.com", "me@gmail.com", "MiniDeck: test email"))
+        self.assertIn("This is a test", msg.get_payload())
+
+        gmail.password = "zzzzzzzzzzzzzzzz"
+        code, r = self.request("POST", "/api/alerts/test")
+        self.assertEqual((code, r["error"]), (502, "Gmail rejected the address or app password"))
+        self.assertEqual(self.request("GET", "/api/alerts")[1]["last_error"], r["error"])
+        self.assertEqual(self.save(email="")[1]["last_error"], "")
+
+        gmail.shutdown()
+        gmail.server_close()
+        self.save(email="me@gmail.com", app_password=GMAIL_APP_PASSWORD)
+        code, r = self.request("POST", "/api/alerts/test")
+        self.assertEqual((code, r["error"]), (502, "couldn't reach Gmail (Connection refused)"))
+
+    def test_checks_email_on_changes_only_and_remember_state_across_restarts(self):
+        gmail = self.start_gmail()
+        alerts = self.server.RequestHandlerClass.alerts
+        self.cfg["alerts"] = {"email": "me@gmail.com", "app_password": GMAIL_APP_PASSWORD, "disk_percent": 90, "off": []}
+        self.cfg["headscale"] = {"server_url": "https://example.invalid:8443"}
+        boot = os.path.join(self.tmp.name, "boot_id")
+        world = {"boot": "a", "used": 0.5, "ssh": "active", "nodes": [1], "cert_days": 60}
+
+        def check():
+            with open(boot, "w") as f:
+                f.write(world["boot"])
+            with mock.patch.object(minideck, "BOOT_ID_FILE", boot), \
+                    mock.patch.object(minideck.shutil, "disk_usage",
+                                      lambda _: shutil._ntuple_diskusage(1000, int(1000 * world["used"]),
+                                                                         1000 - int(1000 * world["used"]))), \
+                    mock.patch.object(minideck, "service_states", lambda names: [
+                        {"name": "ssh", "active": world["ssh"], "loaded": True}]), \
+                    mock.patch.object(minideck, "network_nodes", lambda cfg: [
+                        {"id": i, "name": f"device{i}", "ips": [f"100.64.0.{i}"]} for i in world["nodes"]]), \
+                    mock.patch.object(minideck, "cert_expiry", lambda url: world["cert_days"] * 86400):
+                alerts._cert_checked = 0
+                alerts.check()
+
+        check()                                   # first look: remembers how things are, no email
+        self.assertEqual(self.subjects(gmail, 0), [])
+
+        world.update(boot="b", used=0.95, ssh="failed", nodes=[1, 2], cert_days=5)
+        check()
+        self.assertEqual(self.subjects(gmail, 5), sorted([
+            "MiniDeck: the mini PC restarted", "MiniDeck: disk 95% full", "MiniDeck: ssh failed",
+            "MiniDeck: device2 joined your network", "MiniDeck: HTTPS certificate expires in 5 days"]))
+        world["cert_days"] = 4
+        check()                                   # nothing new (the certificate was already reported)
+        self.assertEqual(self.subjects(gmail, 0), [])
+
+        world.update(ssh="activating")
+        check()                                   # starting up isn't a change yet
+        world.update(used=0.5, ssh="active")
+        check()
+        self.assertEqual(self.subjects(gmail, 2), [
+            "MiniDeck: disk space is back to normal", "MiniDeck: ssh is running again"])
+
+        alerts.expect_change("ssh")               # stopped from MiniDeck: no email
+        world["ssh"] = "inactive"
+        check()
+        self.assertEqual(self.subjects(gmail, 0), [])
+
+        self.cfg["alerts"]["off"] = ["disk"]
+        world["used"] = 0.97
+        check()
+        self.assertEqual(self.subjects(gmail, 0), [])
+
+        # A restarted MiniDeck reads the saved state and doesn't repeat anything.
+        alerts = minideck.Alerts(self.cfg, self.server.RequestHandlerClass.activity)
+        check()
+        self.assertEqual(self.subjects(gmail, 0), [])
+        world["nodes"] = [1, 2, 3]
+        check()
+        self.assertEqual(self.subjects(gmail, 1), ["MiniDeck: device3 joined your network"])
+        with open(self.cfg["activity_log"]) as f:
+            self.assertIn("Alert emailed: device3 joined your network", f.read())
+
+    def test_gmail_connection_checks_the_certificate(self):
+        ctx = minideck.smtp_context()
+        self.assertEqual((ctx.verify_mode, ctx.check_hostname), (ssl.CERT_REQUIRED, True))
+
+    def test_certificate_expiry_is_read_from_the_live_server(self):
+        gmail = FakeGmail(self.cert, self.key)    # any TLS server will do; this one serves the test cert
+        threading.Thread(target=gmail.serve_forever, daemon=True).start()
+        self.addCleanup(gmail.server_close)
+        self.addCleanup(gmail.shutdown)
+        url = f"https://127.0.0.1:{gmail.server_address[1]}"
+        with self.assertRaises(ssl.SSLCertVerificationError):
+            minideck.cert_expiry(url)             # self-signed: not trusted by the system
+        trusted = ssl.create_default_context(cafile=self.cert)
+        with mock.patch.object(minideck.ssl, "create_default_context", lambda: trusted):
+            left = minideck.cert_expiry(url)
+        self.assertAlmostEqual(left / 86400, 2, delta=0.1)
+
+    def test_five_wrong_sign_ins_send_one_alert(self):
+        gmail = self.start_gmail()
+        self.cfg["alerts"] = {"email": "me@gmail.com", "app_password": GMAIL_APP_PASSWORD, "disk_percent": 90, "off": []}
+        for _ in range(7):
+            self.request("POST", "/api/login", {"password": "wrong"})
+        self.assertEqual(self.subjects(gmail, 1), ["MiniDeck: 5 wrong sign-ins"])
+
+
+if __name__ == "__main__":
+    unittest.main()

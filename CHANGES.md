@@ -2,6 +2,9 @@
 
 The newest version is at the top. MiniDeck shows its notes before you update.
 
+## 2026.12.02.1
+- Email alerts through your Gmail: disk almost full, a service stopping or coming back, a new device on your network, repeated wrong sign-ins, the mini PC restarting, and the HTTPS certificate nearing expiry. Set them up on the Overview tab under Alerts.
+
 ## 2026.12.02
 - Updates from your phone: Overview > MiniDeck > Check for updates.
 - The Command tab is rebuilt: output appears live, a Stop button, `cd` that sticks between commands, one-tap recent commands, and up to 30 minutes per command.
